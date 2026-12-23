@@ -1,0 +1,15 @@
+mqtt:
+  host: "localhost"
+  port: 1883
+  username: ""
+  password: ""
+  topic_prefix: "airfryer"
+  client_id: "mqttfryer"
+  qos: 1
+  tls: false
+web:
+  listen: "127.0.0.1:8080"
+  username: "admin"
+  password_hash: ""
+  allow_insecure_local_setup: false
+devices: []
