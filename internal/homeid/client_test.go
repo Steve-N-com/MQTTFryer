@@ -21,6 +21,9 @@ func TestProvisioning(t *testing.T) {
 		case strings.HasSuffix(p, "sendCode"):
 			fmt.Fprint(w, `{"errorCode":0,"vToken":"fixture-token"}`)
 		case strings.HasSuffix(p, "email.login"):
+			if err := r.ParseForm(); err != nil || r.Form.Get("targetEnv") != "mobile" || r.Form.Get("vToken") != "fixture-token" || r.Form.Get("code") != "123456" {
+				t.Error("incorrect OTP verification form")
+			}
 			fmt.Fprint(w, `{"errorCode":0,"sessionInfo":{"cookieValue":"fixture-session"}}`)
 		case strings.HasSuffix(p, "/authorize"):
 			state = r.URL.Query().Get("state")
@@ -109,5 +112,36 @@ func TestMigrationCredentialLookup(t *testing.T) {
 	a.IoT = false
 	if _, e = c.MigrationCredentials(context.Background(), a); e == nil {
 		t.Fatal("accepted non-IoT appliance")
+	}
+}
+
+func TestOTPVerificationDiagnostics(t *testing.T) {
+	for _, tc := range []struct {
+		name, reply, want string
+	}{
+		{"registration pending", `{"errorCode":206001,"errorMessage":"fixture-private-value"}`, "error 206001"},
+		{"verification pending", `{"errorCode":206002,"errorMessage":"fixture-private-value"}`, "error 206002"},
+		{"unknown rejection", `{"errorCode":403123,"errorMessage":"fixture-private-value"}`, "error 403123"},
+		{"success without session", `{"errorCode":0,"errorMessage":"fixture-private-value"}`, "accepted the code (error 0) but returned no session token"},
+		{"missing status", `{"errorMessage":"fixture-private-value"}`, "did not include an error code"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/accounts.auth.otp.email.login" {
+					t.Error("failed OTP must not continue to authorization")
+					w.WriteHeader(404)
+					return
+				}
+				fmt.Fprint(w, tc.reply)
+			}))
+			defer srv.Close()
+			c := New()
+			defer c.Close()
+			c.auth, c.email, c.vtoken = srv.URL, "fixture@example.invalid", "fixture-token"
+			_, err := c.Finish(context.Background(), "012345")
+			if err == nil || !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), "fixture-private-value") {
+				t.Fatalf("unexpected verification diagnostic: %v", err)
+			}
+		})
 	}
 }

@@ -139,11 +139,32 @@ func (c *Client) Start(ctx context.Context, email string) error {
 	if e := c.form(ctx, "/accounts.auth.otp.email.sendCode", url.Values{"email": {email}}, &res); e != nil {
 		return e
 	}
-	if res.ErrorCode == nil || *res.ErrorCode != 0 || res.VToken == "" {
-		return errors.New("HomeID did not send a code")
+	if e := otpError("code request", res.ErrorCode); e != nil {
+		return e
+	}
+	if res.VToken == "" {
+		return errors.New("HomeID code request succeeded but returned no verification token")
 	}
 	c.email, c.vtoken = email, res.VToken
 	return nil
+}
+
+// Only expose numeric vendor status codes and fixed guidance, never raw replies,
+// which may contain personal data, verification tokens or session credentials.
+func otpError(stage string, code *int) error {
+	if code == nil {
+		return fmt.Errorf("HomeID %s response did not include an error code", stage)
+	}
+	switch *code {
+	case 0:
+		return nil
+	case 206001:
+		return fmt.Errorf("HomeID %s: account registration or required consent is incomplete (error 206001); complete it in the official HomeID app", stage)
+	case 206002:
+		return fmt.Errorf("HomeID %s: account verification is pending (error 206002); complete verification in the official HomeID app", stage)
+	default:
+		return fmt.Errorf("HomeID %s failed (error %d); request a fresh code and report this error number if it persists", stage, *code)
+	}
 }
 func (c *Client) Finish(ctx context.Context, code string) ([]Appliance, error) {
 	var res struct {
@@ -155,11 +176,14 @@ func (c *Client) Finish(ctx context.Context, code string) ([]Appliance, error) {
 	if len(code) < 4 || len(code) > 12 || c.vtoken == "" {
 		return nil, errors.New("invalid or expired verification code")
 	}
-	if e := c.form(ctx, "/accounts.auth.otp.email.login", url.Values{"email": {c.email}, "code": {code}, "vToken": {c.vtoken}}, &res); e != nil {
+	if e := c.form(ctx, "/accounts.auth.otp.email.login", url.Values{"email": {c.email}, "code": {code}, "vToken": {c.vtoken}, "targetEnv": {"mobile"}}, &res); e != nil {
 		return nil, e
 	}
-	if res.ErrorCode == nil || *res.ErrorCode != 0 || res.Session.Value == "" {
-		return nil, errors.New("HomeID rejected the code; check registration and consent in the official app")
+	if e := otpError("code verification", res.ErrorCode); e != nil {
+		return nil, e
+	}
+	if res.Session.Value == "" {
+		return nil, errors.New("HomeID accepted the code (error 0) but returned no session token; login response format is unsupported")
 	}
 	c.email, c.vtoken = "", ""
 	verifier, state := Nonce(), Nonce()
