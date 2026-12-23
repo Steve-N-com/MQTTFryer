@@ -10,6 +10,8 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"reflect"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -50,6 +52,8 @@ type Device struct {
 	IdleSeconds          int    `yaml:"idle_seconds" json:"idle_seconds"`
 	CookingSeconds       int    `yaml:"cooking_seconds" json:"cooking_seconds"`
 	RetrySeconds         int    `yaml:"retry_seconds" json:"retry_seconds"`
+	CloudThing           string `yaml:"cloud_thing,omitempty" json:"-"`
+	CloudRefreshToken    string `yaml:"cloud_refresh_token,omitempty" json:"-"`
 	AllowCommands        bool   `yaml:"allow_commands" json:"allow_commands"`
 }
 type Config struct {
@@ -119,6 +123,8 @@ func (c Config) Validate() error {
 		return errors.New("invalid web port")
 	}
 	seen := map[string]bool{}
+	cloudTokens := map[string]bool{}
+	cloudThings := map[string]bool{}
 	for _, d := range c.Devices {
 		if d.Name == "" || d.Location == "" || strings.ContainsAny(d.Name+d.Location, "/+#") {
 			return errors.New("invalid device location or name")
@@ -132,8 +138,21 @@ func (c Config) Validate() error {
 		}
 		seen[key] = true
 		d = d.Defaults()
-		if d.Adapter != "spectre" {
+		if d.Adapter == "fusion" {
+			if d.CloudRefreshToken != "" && cloudTokens[d.CloudRefreshToken] {
+				return errors.New("each cloud device requires a separate HomeID login")
+			}
+			if d.CloudThing != "" && cloudThings[d.CloudThing] {
+				return errors.New("duplicate cloud device")
+			}
+			cloudTokens[d.CloudRefreshToken] = true
+			cloudThings[d.CloudThing] = true
+		}
+		if d.Adapter != "spectre" && d.Adapter != "fusion" {
 			return fmt.Errorf("unsupported adapter for %s", key)
+		}
+		if d.Adapter == "fusion" && (d.AllowCommands || (d.CloudThing != "" && !ValidThing(d.CloudThing))) {
+			return errors.New("invalid FUSION configuration; cloud relay is read-only")
 		}
 		if d.Scheme != "http" && d.Scheme != "https" {
 			return errors.New("device scheme must be http or https")
@@ -174,6 +193,7 @@ type Store struct {
 	path     string
 	cfg      Config
 	writable bool
+	revision uint64
 }
 
 func Open(dir string) (*Store, error) {
@@ -224,10 +244,26 @@ func (s *Store) Get() Config {
 }
 func (s *Store) Writable() bool { s.mu.RLock(); defer s.mu.RUnlock(); return s.writable }
 
+var thingPattern = regexp.MustCompile(`^[A-Za-z0-9:_-]{1,128}$`)
+
+func ValidThing(v string) bool { return thingPattern.MatchString(v) }
+
+// RuntimeConfig returns a snapshot and revision; automatic token rotations do
+// not change the worker revision, while operator changes do.
+func (s *Store) RuntimeConfig() (Config, uint64) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	c := s.cfg
+	c.Devices = append([]Device{}, c.Devices...)
+	return c, s.revision
+}
+
 type DeviceSecrets struct {
-	ClientID      *string `json:"client_id"`
-	ClientSecret  *string `json:"client_secret"`
-	EncryptionKey *string `json:"encryption_key"`
+	ClientID          *string `json:"client_id"`
+	ClientSecret      *string `json:"client_secret"`
+	EncryptionKey     *string `json:"encryption_key"`
+	CloudThing        *string `json:"cloud_thing"`
+	CloudRefreshToken *string `json:"cloud_refresh_token"`
 }
 type Secrets struct {
 	MQTTPassword *string                  `json:"mqtt_password"`
@@ -248,11 +284,12 @@ func (s *Store) Provision(key, id, secret, aes string) error {
 	defer s.mu.Unlock()
 	c := s.cfg
 	c.Devices = append([]Device{}, c.Devices...)
-	for _, d := range c.Devices {
+	for i, d := range c.Devices {
 		if d.Key() == key {
 			if d.Host == "" {
 				return errors.New("configure the local address first")
 			}
+			c.Devices[i].Adapter = "spectre"
 			values := DeviceSecrets{ClientID: &id, ClientSecret: &secret}
 			if aes != "" {
 				values.EncryptionKey = &aes
@@ -261,6 +298,52 @@ func (s *Store) Provision(key, id, secret, aes string) error {
 		}
 	}
 	return errors.New("unknown device")
+}
+
+// ProvisionCloud is called only after explicit user confirmation.
+func (s *Store) ProvisionCloud(key, thing, refresh string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !ValidThing(thing) || refresh == "" {
+		return errors.New("cloud device or refresh token unavailable")
+	}
+	c := s.cfg
+	c.Devices = append([]Device{}, c.Devices...)
+	for i := range c.Devices {
+		if c.Devices[i].Key() == key {
+			c.Devices[i].Adapter = "fusion"
+			c.Devices[i].AllowCommands = false
+			return s.updateSecrets(c, Secrets{Devices: map[string]DeviceSecrets{key: {CloudThing: &thing, CloudRefreshToken: &refresh}}})
+		}
+	}
+	return errors.New("unknown device")
+}
+
+// RotateCloudToken commits a rotated credential without restarting the worker.
+// Compare-and-swap prevents a stale worker from overwriting a new login.
+func (s *Store) RotateCloudToken(key, thing, old, next string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.writable || next == "" {
+		return errors.New("cloud token cannot be persisted")
+	}
+	c := s.cfg
+	c.Devices = append([]Device{}, c.Devices...)
+	for i := range c.Devices {
+		d := &c.Devices[i]
+		if d.Key() == key && d.Adapter == "fusion" && d.CloudThing == thing && d.CloudRefreshToken == old {
+			d.CloudRefreshToken = next
+			if err := c.Validate(); err != nil {
+				return errors.New("cloud token rotation rejected")
+			}
+			if err := s.persist(c); err != nil {
+				return errors.New("cloud token cannot be persisted")
+			}
+			slog.Info("cloud refresh token rotated", "device", key)
+			return nil
+		}
+	}
+	return errors.New("cloud configuration changed; reauthenticate if needed")
 }
 
 func (s *Store) updateSecrets(c Config, secrets Secrets) (err error) {
@@ -297,6 +380,11 @@ func (s *Store) updateSecrets(c Config, secrets Secrets) (err error) {
 	for i := range c.Devices {
 		d := &c.Devices[i]
 		p := old[d.Key()]
+		if p.Adapter == "fusion" && d.Adapter == "fusion" {
+			d.CloudThing, d.CloudRefreshToken = p.CloudThing, p.CloudRefreshToken
+		} else {
+			d.CloudThing, d.CloudRefreshToken = "", ""
+		}
 		if p.Host != d.Host || p.Scheme != d.Scheme || p.Port != d.Port || p.CertificateSHA256 != d.CertificateSHA256 {
 			p = Device{}
 		}
@@ -313,6 +401,19 @@ func (s *Store) updateSecrets(c Config, secrets Secrets) (err error) {
 			if v.EncryptionKey != nil {
 				d.EncryptionKey = *v.EncryptionKey
 			}
+			if d.Adapter == "fusion" {
+				if v.CloudThing != nil {
+					d.CloudThing = *v.CloudThing
+				}
+				if v.CloudRefreshToken != nil {
+					d.CloudRefreshToken = *v.CloudRefreshToken
+				}
+			}
+		}
+	}
+	for i := range c.Devices {
+		if c.Devices[i].Adapter == "fusion" {
+			c.Devices[i].ClientID, c.Devices[i].ClientSecret, c.Devices[i].EncryptionKey = "", "", ""
 		}
 	}
 	for key := range secrets.Devices {
@@ -330,12 +431,23 @@ func (s *Store) updateSecrets(c Config, secrets Secrets) (err error) {
 	if err := c.Validate(); err != nil {
 		return err
 	}
-	stage = "encode"
+	stage = "persist"
+	oldConfig := s.cfg
+	if err := s.persist(c); err != nil {
+		return err
+	}
+	if oldConfig.MQTT != c.MQTT || !reflect.DeepEqual(oldConfig.Devices, c.Devices) {
+		s.revision++
+	}
+	logConfigChange(oldConfig, c)
+	return nil
+}
+
+func (s *Store) persist(c Config) error {
 	b, err := yaml.Marshal(c)
 	if err != nil {
 		return err
 	}
-	stage = "persist"
 	dir := filepath.Dir(s.path)
 	f, err := os.CreateTemp(dir, ".config-")
 	if err != nil {
@@ -360,7 +472,6 @@ func (s *Store) updateSecrets(c Config, secrets Secrets) (err error) {
 	if err = os.Rename(f.Name(), s.path); err != nil {
 		return err
 	}
-	logConfigChange(s.cfg, c)
 	s.cfg = c
 	return nil
 }
@@ -384,7 +495,7 @@ func logConfigChange(old, next Config) {
 		} else if p != d {
 			slog.Info("device configuration changed", "device", d.Key(),
 				"endpoint_changed", p.Host != d.Host || p.Port != d.Port || p.Scheme != d.Scheme,
-				"credentials_changed", p.ClientID != d.ClientID || p.ClientSecret != d.ClientSecret || p.EncryptionKey != d.EncryptionKey || p.CertificateSHA256 != d.CertificateSHA256)
+				"credentials_changed", p.ClientID != d.ClientID || p.ClientSecret != d.ClientSecret || p.EncryptionKey != d.EncryptionKey || p.CertificateSHA256 != d.CertificateSHA256 || p.CloudRefreshToken != d.CloudRefreshToken || p.CloudThing != d.CloudThing)
 		}
 		delete(previous, d.Key())
 	}

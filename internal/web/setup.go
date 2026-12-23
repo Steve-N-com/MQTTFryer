@@ -44,6 +44,7 @@ func (s *Server) setup(w http.ResponseWriter, r *http.Request) {
 		Index     int
 		Device    string
 		Migration bool
+		Cloud     bool
 	}
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
@@ -126,7 +127,7 @@ func (s *Server) setup(w http.ResponseWriter, r *http.Request) {
 		// Keep tokens in memory only until apply/cancel or expiry when a migration lookup is available.
 		hasMigration := false
 		for _, a := range list {
-			if a.IoT && a.ID != "" && a.Supported() {
+			if (a.IoT && a.ID != "" && a.Supported()) || v.client.CloudAvailable(a) {
 				hasMigration = true
 			}
 		}
@@ -139,6 +140,7 @@ func (s *Server) setup(w http.ResponseWriter, r *http.Request) {
 			Firmware    string `json:"firmware"`
 			Credentials bool   `json:"credentials"`
 			Migration   bool   `json:"migration"`
+			Cloud       bool   `json:"cloud"`
 		}
 		items := []item{}
 		for _, a := range list {
@@ -147,13 +149,37 @@ func (s *Server) setup(w http.ResponseWriter, r *http.Request) {
 			if name == "" {
 				name = a.FriendlyName
 			}
-			items = append(items, item{name, a.Model, a.Firmware, c.ID != "" && c.Secret != "", a.IoT && a.ID != "" && a.Supported()})
+			cloud := v.client.CloudAvailable(a)
+			local := c.ID != "" && c.Secret != ""
+			migration := a.IoT && a.ID != "" && a.Supported() && !a.CloudOnly() && !cloud
+			items = append(items, item{name, a.Model, a.Firmware, local, migration, cloud})
 		}
 		respond(items)
 	case "/api/homeid/apply":
 		v := s.setupState.sessions[req.Session]
 		if v == nil || req.Index < 0 || req.Index >= len(v.appliances) {
 			http.Error(w, "setup selection expired or invalid", 400)
+			return
+		}
+		a := v.appliances[req.Index]
+		if req.Cloud {
+			if req.Migration {
+				http.Error(w, "choose one setup method", 400)
+				return
+			}
+			thing, refresh, e := v.client.CloudProvision(a)
+			if e != nil {
+				http.Error(w, e.Error(), 400)
+				return
+			}
+			if e = s.Store.ProvisionCloud(req.Device, thing, refresh); e != nil {
+				http.Error(w, "cloud configuration could not be saved", 400)
+				return
+			}
+			slog.Info("HomeID FUSION relay configured", "device", req.Device)
+			v.client.Close()
+			delete(s.setupState.sessions, req.Session)
+			w.WriteHeader(204)
 			return
 		}
 		targetOK := false
@@ -166,9 +192,12 @@ func (s *Server) setup(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "configure the target device and local address first", 400)
 			return
 		}
-		a := v.appliances[req.Index]
 		c := a.Credentials()
 		if (c.ID == "" || c.Secret == "") && req.Migration {
+			if a.CloudOnly() || v.client.CloudAvailable(a) {
+				http.Error(w, "use FUSION cloud relay instead of migration", 400)
+				return
+			}
 			var e error
 			c, e = v.client.MigrationCredentials(ctx, a)
 			if e != nil {

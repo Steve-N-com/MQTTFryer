@@ -24,14 +24,14 @@ import (
 const apiKey = "4_JGZWlP8eQHpEqkvQElolbA" // public mobile application identifier
 const clientID = "-u6aTznrxp9_9e_0a57CpvEG"
 const redirectURI = "com.philips.ka.oneka.app.prod://oauthredirect"
-const scope = "openid profile email DI.Account.read DI.AccountProfile.read DI.AccountGeneralConsent.read DI.GeneralConsent.read subscriptions consent profile_extended DI.AccountSubscription.read"
+const scope = "openid profile email offline_access DI.Account.read DI.AccountProfile.read DI.AccountGeneralConsent.read DI.GeneralConsent.read subscriptions consent profile_extended DI.AccountSubscription.read"
 
 var modelPattern = regexp.MustCompile(`(?i)HD(9285|9280|928X|9255)`)
 
 type Client struct {
-	http                 *http.Client
-	auth, backend, iot   string
-	email, vtoken, token string
+	http                          *http.Client
+	auth, backend, iot            string
+	email, vtoken, token, refresh string
 }
 type Credentials struct {
 	ID     string `json:"client_id"`
@@ -40,6 +40,10 @@ type Credentials struct {
 }
 type Appliance struct {
 	ID           string          `json:"id"`
+	UUID         string          `json:"uuid"`
+	Thing        string          `json:"thingName"`
+	ExternalID   string          `json:"externalDeviceId"`
+	MAC          string          `json:"macAddress"`
 	Model        string          `json:"ctn"`
 	Name         string          `json:"name"`
 	FriendlyName string          `json:"friendlyName"`
@@ -257,12 +261,14 @@ func (c *Client) Finish(ctx context.Context, code string) (appliances []Applianc
 		return nil, e
 	}
 	var tokens struct {
-		Access string `json:"access_token"`
+		Access  string `json:"access_token"`
+		Refresh string `json:"refresh_token"`
 	}
 	if json.Unmarshal(b, &tokens) != nil || tokens.Access == "" {
 		return nil, errors.New("HomeID access token unavailable")
 	}
 	c.token = tokens.Access
+	c.refresh = tokens.Refresh
 	slog.Info("HomeID OAuth authorization completed")
 	return c.appliances(ctx)
 }
@@ -385,6 +391,30 @@ func (c *Client) appliances(ctx context.Context) ([]Appliance, error) {
 	if e != nil && iotErr != nil {
 		return nil, errors.New("HomeID device registries unavailable; use manual local credentials")
 	}
+	// Resolve the HomeID record to the exact IoT thing by account registry ID
+	// or MAC, never by model/name. An ambiguous match is not provisionable.
+	for i := range list {
+		if list[i].IoT {
+			continue
+		}
+		list[i].Thing = ""
+		var match string
+		ambiguous := false
+		for _, d := range list {
+			if !d.IoT || d.Thing == "" {
+				continue
+			}
+			if (list[i].ExternalID != "" && (strings.EqualFold(list[i].ExternalID, d.ID) || strings.EqualFold(list[i].ExternalID, d.UUID))) || (normalizeMAC(list[i].MAC) != "" && normalizeMAC(list[i].MAC) == normalizeMAC(d.MAC)) {
+				if match != "" && match != d.Thing {
+					ambiguous = true
+				}
+				match = d.Thing
+			}
+		}
+		if !ambiguous {
+			list[i].Thing = match
+		}
+	}
 	filtered := []Appliance{}
 	for _, a := range list {
 		if a.Supported() || (a.Model == "" && a.ModelName == "" && a.Credentials().ID != "" && a.Credentials().Secret != "") {
@@ -435,7 +465,36 @@ func (c *Client) MigrationCredentials(ctx context.Context, a Appliance) (result 
 
 // Close discards the temporary cloud session. No account tokens go to disk.
 func (c *Client) Close() {
-	c.token, c.email, c.vtoken = "", "", ""
+	c.token, c.email, c.vtoken, c.refresh = "", "", "", ""
 	c.http.CloseIdleConnections()
 	slog.Info("HomeID session closed")
+}
+
+func normalizeMAC(v string) string {
+	v = strings.ToLower(strings.NewReplacer(":", "", "-", "").Replace(v))
+	if len(v) != 12 {
+		return ""
+	}
+	for _, r := range v {
+		if !strings.ContainsRune("0123456789abcdef", r) {
+			return ""
+		}
+	}
+	return v
+}
+
+func (a Appliance) CloudOnly() bool {
+	return a.ExternalID != "" || strings.Contains(a.Firmware, "/")
+}
+
+// CloudAvailable requires an account-scoped, resolved thing and refresh token.
+func (c *Client) CloudAvailable(a Appliance) bool {
+	return a.Supported() && a.Thing != "" && c.refresh != ""
+}
+
+func (c *Client) CloudProvision(a Appliance) (thing, refresh string, err error) {
+	if !c.CloudAvailable(a) {
+		return "", "", errors.New("FUSION device or refresh token unavailable; sign in again")
+	}
+	return a.Thing, c.refresh, nil
 }

@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"reflect"
 	"strings"
 	"syscall"
 	"time"
@@ -49,7 +48,7 @@ func main() {
 		logger.Error("configuration could not be loaded")
 		os.Exit(1)
 	}
-	cfg := store.Get()
+	cfg, revision := store.RuntimeConfig()
 	logger.Info("configuration loaded", "writable", store.Writable(), "devices", len(cfg.Devices), "web_listen", cfg.Web.Listen, "web_locked", cfg.Web.PasswordHash == "")
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
@@ -66,7 +65,7 @@ func main() {
 		workerCtx, stop := context.WithCancel(ctx)
 		cancel = stop
 		finished = make(chan struct{})
-		go func() { defer close(finished); mqtt.Run(workerCtx, c, monitor) }()
+		go func() { defer close(finished); mqtt.Run(workerCtx, c, monitor, store) }()
 	}
 	start(cfg)
 	ticker := time.NewTicker(time.Second)
@@ -83,9 +82,9 @@ loop:
 			}
 			break loop
 		case <-ticker.C:
-			next := store.Get()
+			next, nextRevision := store.RuntimeConfig()
 			mqttChanged := next.MQTT != cfg.MQTT
-			devicesChanged := !reflect.DeepEqual(next.Devices, cfg.Devices)
+			devicesChanged := nextRevision != revision
 			if next.Web.Listen != cfg.Web.Listen {
 				logger.Warn("web listener change requires restart")
 			}
@@ -93,10 +92,13 @@ loop:
 				logger.Info("reloading MQTT and device configuration", "mqtt_changed", mqttChanged, "devices_changed", devicesChanged)
 				cancel()
 				<-finished
+				// A worker may have persisted a rotated token while shutting down.
+				next, nextRevision = store.RuntimeConfig()
 				start(next)
 				logger.Info("MQTT and device configuration reloaded")
 			}
 			cfg = next
+			revision = nextRevision
 		}
 	}
 	logger.Info("MQTTFryer shutting down")

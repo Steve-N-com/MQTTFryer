@@ -1,6 +1,6 @@
 # Third-party notices
 
-The Philips SPECTRE protocol adapter is a Go adaptation of protocol details and algorithms in [Philips HomeID for Home Assistant](https://github.com/renaudallard/homeassistant_philips_homeid), specifically `local_models.py`, `local_api.py`, `cloud_auth.py` and `cloud_api.py`. The original BSD-2-Clause license is reproduced below. MQTTFryer remains GPL-3.0.
+The Philips SPECTRE and FUSION relay protocol adapters is a Go adaptation of protocol details and algorithms in [Philips HomeID for Home Assistant](https://github.com/renaudallard/homeassistant_philips_homeid), specifically `local_models.py`, `local_api.py`, `cloud_auth.py` and `cloud_api.py`, and `mqtt_api.py`. The original BSD-2-Clause license is reproduced below. MQTTFryer remains GPL-3.0.
 
 BSD 2-Clause License
 

@@ -32,3 +32,7 @@ devices: []
 #     cooking_seconds: 5
 #     retry_seconds: 30
 #     allow_commands: false
+
+# FUSION cloud-only device: set adapter: fusion and allow_commands: false.
+# Provision cloud_thing and cloud_refresh_token through HomeID web setup.
+# Keep both values private; they are stored only in your mounted config.

@@ -66,7 +66,7 @@ func signal(c chan struct{}) {
 	default:
 	}
 }
-func Run(ctx context.Context, c config.Config, monitor *Monitor) {
+func Run(ctx context.Context, c config.Config, monitor *Monitor, store *config.Store) {
 	monitor.Reset()
 	slog.Info("MQTT worker starting", "broker", c.MQTT.Host, "port", c.MQTT.Port, "tls", c.MQTT.TLS, "qos", c.MQTT.QoS, "devices", len(c.Devices))
 	workers := make([]*worker, 0, len(c.Devices))
@@ -152,7 +152,7 @@ func Run(ctx context.Context, c config.Config, monitor *Monitor) {
 	}
 	for _, w := range workers {
 		wg.Add(1)
-		go func(w *worker) { defer wg.Done(); w.run(ctx, monitor, publish) }(w)
+		go func(w *worker) { defer wg.Done(); w.run(ctx, monitor, publish, store) }(w)
 	}
 	<-ctx.Done()
 	slog.Info("MQTT worker stopping")
@@ -166,12 +166,21 @@ func Run(ctx context.Context, c config.Config, monitor *Monitor) {
 	slog.Info("MQTT disconnected")
 }
 
-func (w *worker) run(ctx context.Context, m *Monitor, publish func(string, string, bool)) {
+func (w *worker) run(ctx context.Context, m *Monitor, publish func(string, string, bool), store *config.Store) {
 	base := w.cfg.Key() + "/"
 	logger := slog.With("device", w.cfg.Key())
 	logger.Info("device worker starting", "host", w.cfg.Host, "port", w.cfg.Port, "scheme", w.cfg.Scheme, "idle_seconds", w.cfg.IdleSeconds, "cooking_seconds", w.cfg.CookingSeconds, "retry_seconds", w.cfg.RetrySeconds, "commands_enabled", w.cfg.AllowCommands)
 	defer logger.Info("device worker stopped")
-	adapter, e := airfryer.NewSpectre(w.cfg)
+	var adapter interface {
+		airfryer.Adapter
+		Close()
+	}
+	var e error
+	if w.cfg.Adapter == "fusion" {
+		adapter, e = airfryer.NewFusion(w.cfg, store)
+	} else {
+		adapter, e = airfryer.NewSpectre(w.cfg)
+	}
 	if e != nil {
 		logger.Warn("device adapter initialization failed", "reason", e.Error())
 		failure := DeviceStatus{Error: e.Error(), Updated: time.Now()}
@@ -213,6 +222,17 @@ func (w *worker) run(ctx context.Context, m *Monitor, publish func(string, strin
 			interval = time.Duration(w.cfg.IdleSeconds) * time.Second
 			if s.Active() {
 				interval = time.Duration(w.cfg.CookingSeconds) * time.Second
+			}
+		}
+		if w.cfg.Adapter == "fusion" {
+			minimum := 60 * time.Second
+			if e != nil {
+				minimum = 30 * time.Second
+			} else if s.Active() {
+				minimum = 20 * time.Second
+			}
+			if interval < minimum {
+				interval = minimum
 			}
 		}
 		m.set(w.cfg.Key(), state)

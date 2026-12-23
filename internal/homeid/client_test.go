@@ -64,16 +64,16 @@ func TestProvisioning(t *testing.T) {
 			if base64.RawURLEncoding.EncodeToString(h[:]) != challenge {
 				t.Error("wrong PKCE verifier")
 			}
-			fmt.Fprint(w, `{"access_token":"fixture-access"}`)
+			fmt.Fprint(w, `{"access_token":"fixture-access","refresh_token":"fixture-refresh"}`)
 		case p == "/.well-known/tenant/oneka":
 			fmt.Fprint(w, `{"profileUrl":"/profile"}`)
 		case p == "/api/profile":
 			if r.Header.Get("Authorization") != "Bearer fixture-access" {
 				t.Error("missing access token")
 			}
-			fmt.Fprint(w, `{"_embedded":{"userAppliances":{"_embedded":{"item":[{"name":"Fixture HD9285","clientId":"aWQ=","clientSecret":"c2VjcmV0"}]}}}}`)
+			fmt.Fprint(w, `{"_embedded":{"userAppliances":{"_embedded":{"item":[{"name":"Fixture HD9285","externalDeviceId":"fixture-device","clientId":"aWQ=","clientSecret":"c2VjcmV0"}]}}}}`)
 		case strings.HasSuffix(p, "/user/self/device"):
-			fmt.Fprint(w, `[{"ctn":"HD9280","localCredentials":"{\"client_id\":\"aWQ=\",\"client_secret\":\"c2VjcmV0\"}"},{"ctn":"AC1234"}]`)
+			fmt.Fprint(w, `[{"ctn":"HD9285","id":"fixture-device","thingName":"fixture-thing","localCredentials":"{\"client_id\":\"aWQ=\",\"client_secret\":\"c2VjcmV0\"}"},{"ctn":"AC1234"}]`)
 		default:
 			t.Errorf("unexpected path %s", p)
 			w.WriteHeader(404)
@@ -95,15 +95,21 @@ func TestProvisioning(t *testing.T) {
 		} else if e != nil || len(list) != 2 || list[0].Credentials().ID != "aWQ=" || list[1].Credentials().Secret != "c2VjcmV0" {
 			t.Fatalf("unexpected result: length %d error %v", len(list), e)
 		}
+		if !mismatch {
+			thing, refresh, e := c.CloudProvision(list[0])
+			if e != nil || thing != "fixture-thing" || refresh != "fixture-refresh" {
+				t.Fatal("cloud identity was not resolved")
+			}
+		}
 		if _, e := c.backendLink("https://example.invalid/x"); e == nil {
 			t.Fatal("accepted foreign credential destination")
 		}
 		c.Close()
-		if c.token != "" || c.email != "" || c.vtoken != "" {
+		if c.token != "" || c.email != "" || c.vtoken != "" || c.refresh != "" {
 			t.Fatal("session not discarded")
 		}
 	}
-	for _, secret := range []string{"fixture@example.invalid", "123456", "fixture-token", "fixture-session", "fixture-ticket", "fixture-context", "fixture-code", "fixture-access", "aWQ=", "c2VjcmV0", "login_token="} {
+	for _, secret := range []string{"fixture@example.invalid", "123456", "fixture-token", "fixture-session", "fixture-ticket", "fixture-context", "fixture-code", "fixture-access", "fixture-refresh", "fixture-thing", "fixture-device", "aWQ=", "c2VjcmV0", "login_token="} {
 		if strings.Contains(logs.String(), secret) {
 			t.Fatal("HomeID credential leaked")
 		}
@@ -176,5 +182,39 @@ func TestOTPVerificationDiagnostics(t *testing.T) {
 				t.Fatalf("unexpected verification diagnostic: %v", err)
 			}
 		})
+	}
+}
+
+func TestRelayAuthorizationAndRefresh(t *testing.T) {
+	var gotRefresh, gotSignature, gotID bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/token"):
+			r.ParseForm()
+			gotRefresh = r.Form.Get("refresh_token") == "fixture-refresh" && r.Form.Get("grant_type") == "refresh_token" && r.Form.Get("client_id") == clientID
+			fmt.Fprint(w, `{"access_token":"fixture-access","id_token":"fixture-id-token","refresh_token":"fixture-rotated","expires_in":3600}`)
+		case strings.HasSuffix(r.URL.Path, "/signature"):
+			gotSignature = r.Header.Get("Authorization") == "Bearer fixture-access"
+			fmt.Fprint(w, `{"signature":"fixture-signature"}`)
+		case strings.HasSuffix(r.URL.Path, "/get-id"):
+			var p map[string]string
+			json.NewDecoder(r.Body).Decode(&p)
+			gotID = p["idToken"] == "fixture-id-token" && r.Header.Get("Authorization") == "Bearer fixture-access"
+			fmt.Fprint(w, `{"userId":"fixture-user"}`)
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	defer srv.Close()
+	c := New()
+	defer c.Close()
+	c.auth, c.iot = srv.URL, srv.URL
+	tok, e := c.RefreshRelay(context.Background(), "fixture-refresh")
+	if e != nil || tok.Refresh != "fixture-rotated" {
+		t.Fatal("refresh failed")
+	}
+	sig, user, e := c.RelayAuthorization(context.Background(), tok)
+	if e != nil || sig != "fixture-signature" || user != "fixture-user" || !gotRefresh || !gotSignature || !gotID {
+		t.Fatal("relay authorization failed")
 	}
 }

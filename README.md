@@ -2,7 +2,7 @@
 
 A standalone Go bridge from compatible Philips Airfryers to MQTT. GPL-3.0.
 
-**Experimental: local SPECTRE API for HD9285/HD9280/HD9255, tested with simulated HTTP/TLS appliances only. No physical appliance or firmware compatibility has been verified.** LAN discovery, HomeID credential import and non-start settings are also experimental. Cloud-only firmware is not supported. Remote heating is deliberately unsupported pending hardware verification.
+**Experimental: local SPECTRE API for HD9285/HD9280/HD9255, tested with simulated HTTP/TLS appliances only. No physical appliance or firmware compatibility has been verified.** LAN discovery, HomeID credential import and non-start settings are also experimental. FUSION cloud relay is experimental and read-only; it is not yet verified against a physical appliance. Remote heating is deliberately unsupported pending hardware verification.
 
 ## Quick start
 
@@ -24,6 +24,12 @@ A standalone Go bridge from compatible Philips Airfryers to MQTT. GPL-3.0.
 
 MQTTFryer writes timestamped structured logs to standard output (available in Portainer and through `docker service logs`). INFO logs include startup, shutdown, MQTT connection and subscription events, configuration changes, device polling and validated operational state, HTTP request/response status and duration, command outcomes, and HomeID setup/discovery stages. WARN/ERROR logs identify failed operations and retries. No raw device or cloud response bodies, MQTT payloads, complete configuration objects, passwords, client credentials, keys, email addresses, verification codes, authentication headers or session tokens are logged. Configured device labels, local network addresses and operational state can appear in logs; redact these before sharing logs publicly. Configure Docker's logging driver/rotation to retain an appropriate amount of history.
 
+## FUSION cloud relay (experimental)
+
+Cloud-only HD9285 firmware (including 1.6.2/0.6.8) may report no local credentials. Save an Airfryer name and location, sign in with HomeID, select the matching **FUSION cloud relay** entry and confirm. A local host is optional. No migration API is invoked for this option. The relay uses HomeID OAuth refresh and the EU Philips AWS IoT WSS broker, then reads the selected thing's shadow and NCP status port. It publishes the same validated telemetry topics as local mode. Cloud polling is capped at one automatic read per 60 seconds when idle or 20 seconds when cooking (retry at least 30 seconds). If the device is asleep, wake it at its physical control panel; remote writes, wake and heating are disabled. Cloud connectivity and the unofficial vendor protocol are required. No physical or live-cloud verification has been performed.
+
+A writable private configuration directory is required to persist rotated refresh tokens (file mode 0600). The `fusion` adapter uses write-only `cloud_thing` and `cloud_refresh_token` settings; normally these are populated by the HomeID web flow. Each cloud device needs a separate HomeID sign-in. Never commit or share the runtime configuration. Re-run HomeID setup if a token is revoked. Local `spectre` devices continue to work independently.
+
 ## Device configuration
 
 Use HTTP for SPECTRE firmware that requires AES-CBC encryption; configure the 16-byte hexadecimal appliance AES key. If the device supports the authenticated `/di/v1/products/0/security` exchange, the optional `allow_http_key_exchange: true` retrieves it into memory. This legacy exchange sends the key over HTTP without transport authentication: use only on an isolated, trusted LAN and leave disabled otherwise. This does not bypass device authentication. HTTPS uses normal certificate validation, or an explicitly configured SHA-256 fingerprint of the appliance's verified certificate for self-signed devices. Never blindly trust an unknown certificate. The local protocol uses the manufacturer's legacy encryption and is not equivalent to modern authenticated TLS. No automatic downgrade from HTTPS occurs.
@@ -35,10 +41,10 @@ Credentials are stored only in the mounted configuration, not in source or logs.
 1. Pair the device in the official HomeID app and complete any account registration and consent there.
 2. In the web interface, use **Discover on LAN** or enter the device's address manually. Discovery searches mDNS HTTP/HTTPS advertisements for known SPECTRE models. Verify the advertised address independently; results are unauthenticated. On Linux, Docker host networking may be needed for multicast: remove the port mapping and add `network_mode: host` to the compose service, keeping the web listener on loopback where possible.
 3. Save the device configuration. Configure HTTPS certificate trust or legacy HTTP key handling as described above.
-4. Choose the saved device in **HomeID credential setup**, request an email code, and verify it locally. Select the corresponding appliance and save its local credentials. The bridge uses HomeID's public mobile OAuth client and PKCE, authenticating directly with the vendor. Only per-device credentials are written to the configuration; email, OTP and cloud tokens are held briefly in memory and discarded. No account data is transmitted to MQTT.
-5. Check the bridge status. If the cloud does not return local credentials or authentication fails, use manual credential setup. For eligible IoT registry entries without local credentials, the UI offers a separate confirmation to request credentials via the manufacturer migration API. Its real-world effect is unverified and it may affect cloud registration; use manual setup if you do not accept that risk. Firmware that exposes only a cloud relay is not supported. Do not send account passwords, OTPs, keys or unredacted logs in public issues.
+4. Choose the saved device in **HomeID credential setup**, request an email code, and verify it locally. Select the corresponding appliance and save its local credentials. The bridge uses HomeID's public mobile OAuth client and PKCE, authenticating directly with the vendor. For local mode only per-device credentials are written; email, OTP and temporary cloud tokens are discarded. FUSION mode stores a refresh token and thing name in the private configuration. No account data is transmitted to MQTT.
+5. Check the bridge status. If the cloud does not return local credentials or authentication fails, use manual credential setup. For eligible IoT registry entries without local credentials, the UI offers a separate confirmation to request credentials via the manufacturer migration API. Its real-world effect is unverified and it may affect cloud registration; use manual setup if you do not accept that risk. For FUSION firmware, select the cloud relay entry instead of migration. Do not send account passwords, OTPs, keys or unredacted logs in public issues.
 
-Discovery and HomeID sign-in are optional and only available in writable mode. There is no continuous cloud connection. The HomeID APIs are unofficial and may change independently of this project.
+Discovery and HomeID sign-in are optional and only available in writable mode. Local-mode devices have no continuous cloud connection. The HomeID APIs are unofficial and may change independently of this project.
 
 ## MQTT topics
 
@@ -77,6 +83,6 @@ go test -race ./...
 go build ./cmd/mqttfryer
 ```
 
-The CI workflow runs on PRs and pushes to main. The Docker workflow builds and smoke-tests the native image and verifies the amd64, arm64 and arm/v7 build on PRs. PR runs retain a native Docker image (load with `docker load -i mqttfryer-test-amd64.tar.gz`) and a multi-platform OCI archive as temporary Actions artifacts. Only v-prefixed tags publish to GHCR after verification. This project has no cloud runtime dependency or telemetry. Keep runtime config, credential exports and unsanitized logs out of Git.
+The CI workflow runs on PRs and pushes to main. The Docker workflow builds and smoke-tests the native image and verifies the amd64, arm64 and arm/v7 build on PRs. PR runs retain a native Docker image (load with `docker load -i mqttfryer-test-amd64.tar.gz`) and a multi-platform OCI archive as temporary Actions artifacts. Version tags publish to GHCR after verification; the trusted draft PR builds also publish commit-specific experimental tags. Local mode has no cloud runtime dependency; FUSION mode requires Philips cloud access. No application analytics are sent. Keep runtime config, credential exports and unsanitized logs out of Git.
 
 See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

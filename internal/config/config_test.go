@@ -2,6 +2,7 @@ package config
 
 import (
 	"bytes"
+	"encoding/json"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -151,4 +152,53 @@ func TestConfigurationLoggingRedactsSecrets(t *testing.T) {
 			t.Errorf("missing event %q", event)
 		}
 	}
+}
+
+func TestCloudProvisionAndRotation(t *testing.T) {
+	s, e := Open(t.TempDir())
+	if e != nil {
+		t.Fatal(e)
+	}
+	c := s.Get()
+	c.Devices = []Device{{Location: "kitchen", Name: "fryer"}}
+	if e = s.Update(c); e != nil {
+		t.Fatal(e)
+	}
+	if e = s.ProvisionCloud("kitchen/fryer", "fixture-thing", "fixture-refresh"); e != nil {
+		t.Fatal(e)
+	}
+	c, rev := s.RuntimeConfig()
+	if c.Devices[0].Adapter != "fusion" || c.Devices[0].AllowCommands {
+		t.Fatal("not read-only cloud")
+	}
+	if e = s.RotateCloudToken("kitchen/fryer", "fixture-thing", "fixture-refresh", "fixture-new"); e != nil {
+		t.Fatal(e)
+	}
+	c, newRev := s.RuntimeConfig()
+	if c.Devices[0].CloudRefreshToken != "fixture-new" || newRev != rev {
+		t.Fatal("rotation must not restart workers")
+	}
+	if s.RotateCloudToken("kitchen/fryer", "fixture-thing", "fixture-refresh", "fixture-stale") == nil {
+		t.Fatal("stale worker overwritten token")
+	}
+	b, _ := json.Marshal(c)
+	if strings.Contains(string(b), "fixture-new") || strings.Contains(string(b), "fixture-thing") {
+		t.Fatal("cloud identity exposed in JSON")
+	}
+	// A redacted web update preserves credentials.
+	var redacted Config
+	if json.Unmarshal(b, &redacted) != nil || s.Update(redacted) != nil {
+		t.Fatal("web update failed")
+	}
+	if s.Get().Devices[0].CloudRefreshToken != "fixture-new" {
+		t.Fatal("cloud token lost")
+	}
+	reloaded, e := Open(filepath.Dir(s.path))
+	if e != nil || reloaded.Get().Devices[0].CloudRefreshToken != "fixture-new" {
+		t.Fatal("cloud token not persisted across restart")
+	}
+	if ValidThing("fixture/#") || ValidThing("a+b") {
+		t.Fatal("unsafe topic identity")
+	}
+
 }
