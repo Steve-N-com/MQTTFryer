@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"strconv"
@@ -74,7 +75,10 @@ func NewSpectre(d config.Device) (*Spectre, error) {
 	}
 	return s, nil
 }
-func (s *Spectre) Close() { s.http.CloseIdleConnections() }
+func (s *Spectre) Close() {
+	s.http.CloseIdleConnections()
+	slog.Info("device connection closed", "device", s.cfg.Key())
+}
 func parseKey(v string) ([]byte, error) {
 	k, e := hex.DecodeString(strings.TrimSpace(v))
 	if e != nil {
@@ -144,7 +148,15 @@ func crypt(data, key []byte, encrypt bool) ([]byte, error) {
 	}
 	return buf[:len(buf)-n], nil
 }
-func (s *Spectre) requestPort(ctx context.Context, method string, product int, port string, body []byte) ([]byte, error) {
+func (s *Spectre) requestPort(ctx context.Context, method string, product int, port string, body []byte) (result []byte, err error) {
+	logger := slog.With("device", s.cfg.Key(), "method", method, "product", product, "resource", port)
+	started := time.Now()
+	defer func() {
+		if err != nil {
+			logger.Warn("device interaction failed", "reason", err.Error(), "duration_ms", time.Since(started).Milliseconds())
+		}
+	}()
+
 	endpoint := fmt.Sprintf("%s://%s/di/v%d/products/%d/%s", s.cfg.Scheme, net.JoinHostPort(strings.Trim(s.cfg.Host, "[]"), fmt.Sprint(s.cfg.Port)), s.cfg.ProtocolVersion, product, port)
 	if len(body) > 0 && len(s.key) > 0 {
 		var e error
@@ -162,16 +174,28 @@ func (s *Spectre) requestPort(ctx context.Context, method string, product int, p
 		if s.auth != "" {
 			req.Header.Set("Authorization", s.auth)
 		}
+		logger.Info("device HTTP request", "attempt", attempt+1, "encrypted", len(s.key) > 0)
+		startedAttempt := time.Now()
 		resp, e := s.http.Do(req)
 		if e != nil {
+			// Do not log the underlying URL, certificate, or transport response.
+			if errors.Is(e, context.Canceled) {
+				return nil, errors.New("device request canceled")
+			}
+			var ne net.Error
+			if errors.As(e, &ne) && ne.Timeout() {
+				return nil, errors.New("device request timed out")
+			}
 			return nil, errors.New("device request failed")
 		}
+		logger.Info("device HTTP response", "attempt", attempt+1, "status", resp.StatusCode, "duration_ms", time.Since(startedAttempt).Milliseconds())
 		data, e := io.ReadAll(io.LimitReader(resp.Body, 65537))
 		resp.Body.Close()
 		if e != nil || len(data) > 65536 {
 			return nil, errors.New("invalid device response size")
 		}
 		if resp.StatusCode == 401 && attempt == 0 {
+			logger.Info("device authentication challenge received")
 			s.auth, e = credentials(resp.Header.Get("WWW-Authenticate"), s.cfg.ClientID, s.cfg.ClientSecret)
 			if e != nil {
 				return nil, e
@@ -191,11 +215,22 @@ func (s *Spectre) requestPort(ctx context.Context, method string, product int, p
 func (s *Spectre) request(ctx context.Context, method string, body []byte) ([]byte, error) {
 	return s.requestPort(ctx, method, s.cfg.ProductID, "airfryer", body)
 }
-func (s *Spectre) Read(ctx context.Context) (State, error) {
+func (s *Spectre) Read(ctx context.Context) (state State, err error) {
+	defer func() {
+		if err != nil {
+			slog.Warn("device state read failed", "device", s.cfg.Key(), "reason", err.Error())
+			return
+		}
+		// State contains only validated status and typed operational telemetry.
+		b, _ := json.Marshal(state)
+		slog.Info("device state read", "device", s.cfg.Key(), "state", string(b))
+	}()
+
 	if s.cfg.Scheme == "http" && len(s.key) == 0 {
 		if !s.cfg.AllowHTTPKeyExchange {
 			return State{}, errors.New("HTTP firmware requires an AES key")
 		}
+		slog.Info("device key exchange requested", "device", s.cfg.Key())
 		raw, e := s.requestPort(ctx, http.MethodGet, 0, "security", nil)
 		if e != nil {
 			return State{}, e
@@ -210,6 +245,7 @@ func (s *Spectre) Read(ctx context.Context) (State, error) {
 		if e != nil {
 			return State{}, e
 		}
+		slog.Info("device key exchange succeeded", "device", s.cfg.Key())
 	}
 
 	b, e := s.request(ctx, http.MethodGet, nil)
@@ -236,7 +272,23 @@ func (s *Spectre) Read(ctx context.Context) (State, error) {
 	}
 	return State{Available: true, Status: raw.Status, Temperature: raw.Temp, CurrentTemperature: raw.CurTemp, DurationSeconds: raw.Time, RemainingSeconds: raw.CurTime, Fahrenheit: raw.TempUnit, Preset: raw.Preset, DrawerOpen: raw.DrawerOpen}, nil
 }
-func (s *Spectre) Command(ctx context.Context, name, value string) error {
+func (s *Spectre) Command(ctx context.Context, name, value string) (err error) {
+	// Unknown command names and unvalidated payloads may contain arbitrary text.
+	loggedName := "unsupported"
+	switch name {
+	case "pause", "stop", "set_temperature", "set_duration_seconds":
+		loggedName = name
+	}
+	logger := slog.With("device", s.cfg.Key(), "command", loggedName)
+	logger.Info("device command requested")
+	defer func() {
+		if err != nil {
+			logger.Warn("device command rejected", "reason", err.Error())
+		} else {
+			logger.Info("device command accepted")
+		}
+	}()
+
 	if !s.cfg.AllowCommands {
 		return ErrUnsupported
 	}
@@ -295,6 +347,8 @@ func (s *Spectre) Command(ctx context.Context, name, value string) error {
 		}
 	}
 	body, _ := json.Marshal(payload)
+	// This locally generated payload contains only validated settings.
+	logger.Info("device command sending", "settings", string(body))
 	reply, e := s.request(ctx, http.MethodPut, body)
 	if e != nil {
 		return e

@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
@@ -81,7 +82,18 @@ func Nonce() string {
 	}
 	return base64.RawURLEncoding.EncodeToString(b)
 }
-func (c *Client) request(ctx context.Context, method, endpoint, contentType string, body io.Reader, bearer bool) ([]byte, string, error) {
+func (c *Client) request(ctx context.Context, operation, method, endpoint, contentType string, body io.Reader, bearer bool) (data []byte, location string, err error) {
+	// operation is a fixed caller-supplied label, never a URL (which may
+	// contain credentials, account identifiers or OAuth query parameters).
+	logger := slog.With("operation", operation, "method", method)
+	started := time.Now()
+	logger.Info("HomeID request")
+	defer func() {
+		if err != nil {
+			logger.Warn("HomeID request failed", "reason", err.Error(), "duration_ms", time.Since(started).Milliseconds())
+		}
+	}()
+
 	req, e := http.NewRequestWithContext(ctx, method, endpoint, body)
 	if e != nil {
 		return nil, "", errors.New("invalid HomeID request")
@@ -104,6 +116,7 @@ func (c *Client) request(ctx context.Context, method, endpoint, contentType stri
 		return nil, "", errors.New("HomeID request failed")
 	}
 	defer resp.Body.Close()
+	logger.Info("HomeID response", "status", resp.StatusCode, "duration_ms", time.Since(started).Milliseconds())
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 		return nil, resp.Header.Get("Location"), nil
 	}
@@ -119,7 +132,7 @@ func (c *Client) request(ctx context.Context, method, endpoint, contentType stri
 func (c *Client) form(ctx context.Context, path string, vals url.Values, out any) error {
 	vals.Set("apiKey", apiKey)
 	vals.Set("format", "json")
-	b, _, e := c.request(ctx, "POST", c.auth+path, "application/x-www-form-urlencoded", strings.NewReader(vals.Encode()), false)
+	b, _, e := c.request(ctx, path, "POST", c.auth+path, "application/x-www-form-urlencoded", strings.NewReader(vals.Encode()), false)
 	if e != nil {
 		return e
 	}
@@ -128,7 +141,16 @@ func (c *Client) form(ctx context.Context, path string, vals url.Values, out any
 	}
 	return nil
 }
-func (c *Client) Start(ctx context.Context, email string) error {
+func (c *Client) Start(ctx context.Context, email string) (err error) {
+	slog.Info("HomeID verification code requested")
+	defer func() {
+		if err != nil {
+			slog.Warn("HomeID code request failed", "reason", err.Error())
+		} else {
+			slog.Info("HomeID code request accepted")
+		}
+	}()
+
 	if len(email) > 254 || !strings.Contains(email, "@") {
 		return errors.New("enter an existing HomeID email address")
 	}
@@ -166,7 +188,16 @@ func otpError(stage string, code *int) error {
 		return fmt.Errorf("HomeID %s failed (error %d); request a fresh code and report this error number if it persists", stage, *code)
 	}
 }
-func (c *Client) Finish(ctx context.Context, code string) ([]Appliance, error) {
+func (c *Client) Finish(ctx context.Context, code string) (appliances []Appliance, err error) {
+	slog.Info("HomeID code verification started")
+	defer func() {
+		if err != nil {
+			slog.Warn("HomeID setup failed", "reason", err.Error())
+		} else {
+			slog.Info("HomeID setup verified", "appliances", len(appliances))
+		}
+	}()
+
 	var res struct {
 		ErrorCode *int `json:"errorCode"`
 		Session   *struct {
@@ -192,11 +223,12 @@ func (c *Client) Finish(ctx context.Context, code string) ([]Appliance, error) {
 		mobile := res.Token != "" || (res.Session != nil && res.Session.Token != "")
 		return nil, fmt.Errorf("HomeID accepted the code (error 0) but returned no browser session cookie (sessionInfo present: %t; mobile session token present: %t)", res.Session != nil, mobile)
 	}
+	slog.Info("HomeID code verified; browser session received")
 	verifier, state := Nonce(), Nonce()
 	hash := sha256.Sum256([]byte(verifier))
 	issuer := c.auth + "/oidc/op/v1.0/" + apiKey
 	q := url.Values{"client_id": {clientID}, "response_type": {"code"}, "redirect_uri": {redirectURI}, "scope": {scope}, "state": {state}, "code_challenge": {base64.RawURLEncoding.EncodeToString(hash[:])}, "code_challenge_method": {"S256"}, "prompt": {"none"}}
-	_, loc, e := c.request(ctx, "GET", issuer+"/authorize?"+q.Encode(), "", nil, false)
+	_, loc, e := c.request(ctx, "OIDC authorize", "GET", issuer+"/authorize?"+q.Encode(), "", nil, false)
 	if e != nil {
 		return nil, e
 	}
@@ -211,7 +243,7 @@ func (c *Client) Finish(ctx context.Context, code string) ([]Appliance, error) {
 		return nil, errors.New("HomeID authorization ticket missing")
 	}
 	q = url.Values{"context": {u.Query().Get("context")}, "login_token": {res.Session.Value}, "gmidTicket": {ticket.Value}, "client_id": {clientID}}
-	_, loc, e = c.request(ctx, "GET", issuer+"/authorize/continue?"+q.Encode(), "", nil, false)
+	_, loc, e = c.request(ctx, "OIDC continue", "GET", issuer+"/authorize/continue?"+q.Encode(), "", nil, false)
 	if e != nil {
 		return nil, e
 	}
@@ -220,7 +252,7 @@ func (c *Client) Finish(ctx context.Context, code string) ([]Appliance, error) {
 		return nil, errors.New("HomeID authorization redirect did not match; use official app to complete consent")
 	}
 	q = url.Values{"client_id": {clientID}, "grant_type": {"authorization_code"}, "redirect_uri": {redirectURI}, "code": {u.Query().Get("code")}, "code_verifier": {verifier}}
-	b, _, e := c.request(ctx, "POST", issuer+"/token", "application/x-www-form-urlencoded", strings.NewReader(q.Encode()), false)
+	b, _, e := c.request(ctx, "OIDC token exchange", "POST", issuer+"/token", "application/x-www-form-urlencoded", strings.NewReader(q.Encode()), false)
 	if e != nil {
 		return nil, e
 	}
@@ -231,6 +263,7 @@ func (c *Client) Finish(ctx context.Context, code string) ([]Appliance, error) {
 		return nil, errors.New("HomeID access token unavailable")
 	}
 	c.token = tokens.Access
+	slog.Info("HomeID OAuth authorization completed")
 	return c.appliances(ctx)
 }
 func decodeList(b []byte) ([]Appliance, error) {
@@ -275,7 +308,7 @@ func (c *Client) backendLink(link string) (string, error) {
 	return u.String(), nil
 }
 func (c *Client) backendDevices(ctx context.Context) ([]Appliance, error) {
-	b, _, e := c.request(ctx, "GET", c.backend+"/.well-known/tenant/oneka", "", nil, false)
+	b, _, e := c.request(ctx, "backend discovery", "GET", c.backend+"/.well-known/tenant/oneka", "", nil, false)
 	if e != nil {
 		return nil, e
 	}
@@ -289,7 +322,7 @@ func (c *Client) backendDevices(ctx context.Context) ([]Appliance, error) {
 	if e != nil {
 		return nil, e
 	}
-	b, _, e = c.request(ctx, "GET", endpoint, "", nil, true)
+	b, _, e = c.request(ctx, "backend profile", "GET", endpoint, "", nil, true)
 	if e != nil {
 		return nil, e
 	}
@@ -321,7 +354,7 @@ func (c *Client) backendDevices(ctx context.Context) ([]Appliance, error) {
 	q := u.Query()
 	q.Set("includeSkippedPairing", "true")
 	u.RawQuery = q.Encode()
-	b, _, e = c.request(ctx, "GET", u.String(), "", nil, true)
+	b, _, e = c.request(ctx, "backend appliance registry", "GET", u.String(), "", nil, true)
 	if e != nil {
 		return nil, e
 	}
@@ -329,7 +362,12 @@ func (c *Client) backendDevices(ctx context.Context) ([]Appliance, error) {
 }
 func (c *Client) appliances(ctx context.Context) ([]Appliance, error) {
 	list, e := c.backendDevices(ctx)
-	b, _, iotErr := c.request(ctx, "GET", c.iot+"/user/self/device", "", nil, true)
+	if e != nil {
+		slog.Warn("HomeID backend registry unavailable", "reason", e.Error())
+	} else {
+		slog.Info("HomeID backend registry read", "appliances", len(list))
+	}
+	b, _, iotErr := c.request(ctx, "IoT appliance registry", "GET", c.iot+"/user/self/device", "", nil, true)
 	if iotErr == nil {
 		var other []Appliance
 		other, iotErr = decodeList(b)
@@ -337,8 +375,12 @@ func (c *Client) appliances(ctx context.Context) ([]Appliance, error) {
 			for i := range other {
 				other[i].IoT = true
 			}
+			slog.Info("HomeID IoT registry read", "appliances", len(other))
 			list = append(list, other...)
 		}
+	}
+	if iotErr != nil {
+		slog.Warn("HomeID IoT registry unavailable", "reason", iotErr.Error())
 	}
 	if e != nil && iotErr != nil {
 		return nil, errors.New("HomeID device registries unavailable; use manual local credentials")
@@ -354,7 +396,16 @@ func (c *Client) appliances(ctx context.Context) ([]Appliance, error) {
 
 // MigrationCredentials requests local credentials through the vendor's migration
 // endpoint. Call only after explicit user confirmation for the selected IoT device.
-func (c *Client) MigrationCredentials(ctx context.Context, a Appliance) (Credentials, error) {
+func (c *Client) MigrationCredentials(ctx context.Context, a Appliance) (result Credentials, err error) {
+	slog.Info("HomeID migration credential lookup requested")
+	defer func() {
+		if err != nil {
+			slog.Warn("HomeID migration lookup failed", "reason", err.Error())
+		} else {
+			slog.Info("HomeID migration credentials received")
+		}
+	}()
+
 	if c.token == "" || !a.IoT || a.ID == "" || !a.Supported() {
 		return Credentials{}, errors.New("migration lookup unavailable")
 	}
@@ -363,7 +414,7 @@ func (c *Client) MigrationCredentials(ctx context.Context, a Appliance) (Credent
 		q.Set("ctn", a.Model)
 	}
 	body, _ := json.Marshal(map[string]any{"sourceAppId": "com.philips.ka.oneka.app", "deviceIds": []string{a.ID}})
-	b, _, e := c.request(ctx, "POST", c.iot+"/user/self/device-migration?"+q.Encode(), "application/json", strings.NewReader(string(body)), true)
+	b, _, e := c.request(ctx, "IoT migration credential lookup", "POST", c.iot+"/user/self/device-migration?"+q.Encode(), "application/json", strings.NewReader(string(body)), true)
 	if e != nil {
 		return Credentials{}, e
 	}
@@ -383,4 +434,8 @@ func (c *Client) MigrationCredentials(ctx context.Context, a Appliance) (Credent
 }
 
 // Close discards the temporary cloud session. No account tokens go to disk.
-func (c *Client) Close() { c.token, c.email, c.vtoken = "", "", ""; c.http.CloseIdleConnections() }
+func (c *Client) Close() {
+	c.token, c.email, c.vtoken = "", "", ""
+	c.http.CloseIdleConnections()
+	slog.Info("HomeID session closed")
+}

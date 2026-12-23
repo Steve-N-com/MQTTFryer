@@ -1,8 +1,11 @@
 package config
 
 import (
+	"bytes"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -102,5 +105,50 @@ func TestProvisionOnlySelectedDevice(t *testing.T) {
 	}
 	if e = s.Provision("missing", "aWQ=", "c2VjcmV0", ""); e == nil {
 		t.Fatal("unknown device accepted")
+	}
+}
+
+func TestConfigurationLoggingRedactsSecrets(t *testing.T) {
+	var logs bytes.Buffer
+	before := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	defer slog.SetDefault(before)
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := s.Get()
+	c.MQTT.Username = "fixture-private-mqtt-user"
+	c.Web.Username = "fixture-private-web-user"
+	c.Devices = []Device{{Name: "fryer", Location: "kitchen", Host: "localhost"}}
+	password, webPass := "fixture-private-mqtt-password", "fixture-private-web-password"
+	id, secret, key := "Zml4dHVyZS1wcml2YXRlLWlk", "Zml4dHVyZS1wcml2YXRlLXNlY3JldA==", "00112233445566778899aabbccddeeff"
+	if err := s.UpdateSecrets(c, Secrets{MQTTPassword: &password, WebPassword: &webPass, Devices: map[string]DeviceSecrets{"kitchen/fryer": {ClientID: &id, ClientSecret: &secret, EncryptionKey: &key}}}); err != nil {
+		t.Fatal(err)
+	}
+	c = s.Get()
+	hash := c.Web.PasswordHash
+	c.Devices[0].Host = "new-host"
+	if err := s.Update(c); err != nil {
+		t.Fatal(err)
+	}
+	c = s.Get()
+	c.Devices = nil
+	if err := s.Update(c); err != nil {
+		t.Fatal(err)
+	}
+	c.MQTT.Port = -1
+	if err := s.Update(c); err == nil {
+		t.Fatal("invalid update accepted")
+	}
+	for _, secret := range []string{password, webPass, c.MQTT.Username, c.Web.Username, hash, id, secret, key} {
+		if strings.Contains(logs.String(), secret) {
+			t.Fatal("configuration secret leaked")
+		}
+	}
+	for _, event := range []string{"configuration saved", "mqtt_credentials_changed=true", "device configuration added", "device configuration changed", "credentials_changed=true", "device configuration removed", "configuration update rejected"} {
+		if !strings.Contains(logs.String(), event) {
+			t.Errorf("missing event %q", event)
+		}
 	}
 }

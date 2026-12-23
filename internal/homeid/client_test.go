@@ -1,11 +1,13 @@
 package homeid
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -13,6 +15,16 @@ import (
 )
 
 func TestProvisioning(t *testing.T) {
+	var logs bytes.Buffer
+	before := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{ReplaceAttr: func(groups []string, a slog.Attr) slog.Attr {
+		if a.Key == slog.TimeKey {
+			return slog.Attr{}
+		}
+		return a
+	}})))
+	defer slog.SetDefault(before)
+
 	var state, challenge string
 	var mismatch bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -89,6 +101,16 @@ func TestProvisioning(t *testing.T) {
 		c.Close()
 		if c.token != "" || c.email != "" || c.vtoken != "" {
 			t.Fatal("session not discarded")
+		}
+	}
+	for _, secret := range []string{"fixture@example.invalid", "123456", "fixture-token", "fixture-session", "fixture-ticket", "fixture-context", "fixture-code", "fixture-access", "aWQ=", "c2VjcmV0", "login_token="} {
+		if strings.Contains(logs.String(), secret) {
+			t.Fatal("HomeID credential leaked")
+		}
+	}
+	for _, event := range []string{"HomeID verification code requested", "HomeID code verified", "OIDC continue", "HomeID OAuth authorization completed", "HomeID setup verified", "HomeID setup failed"} {
+		if !strings.Contains(logs.String(), event) {
+			t.Errorf("missing event %q", event)
 		}
 	}
 }

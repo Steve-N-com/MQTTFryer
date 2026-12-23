@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"mime"
 	"net/http"
 	"strings"
@@ -54,11 +55,14 @@ func (s *Server) setup(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/api/discover" {
 		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 		defer cancel()
+		slog.Info("LAN device discovery started")
 		devices, e := discovery.Scan(ctx)
 		if e != nil {
+			slog.Warn("LAN device discovery failed")
 			http.Error(w, "LAN discovery unavailable", 502)
 			return
 		}
+		slog.Info("LAN device discovery completed", "devices", len(devices))
 		respond(devices)
 		return
 	}
@@ -77,6 +81,7 @@ func (s *Server) setup(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
 	case "/api/homeid/start":
 		if now.Sub(s.setupState.lastStart) < 30*time.Second {
+			slog.Warn("HomeID code request rate limited")
 			http.Error(w, "wait before requesting another code", 429)
 			return
 		}
@@ -106,6 +111,7 @@ func (s *Server) setup(w http.ResponseWriter, r *http.Request) {
 	case "/api/homeid/verify":
 		v := s.setupState.sessions[req.Session]
 		if v == nil || v.appliances != nil {
+			slog.Warn("HomeID verification ignored; setup expired or already verified")
 			http.Error(w, "setup expired or already verified", 400)
 			return
 		}
@@ -175,13 +181,16 @@ func (s *Server) setup(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if e := s.Store.Provision(req.Device, c.ID, c.Secret, c.Key); e != nil {
+			slog.Warn("HomeID credentials could not be saved")
 			http.Error(w, e.Error(), 400)
 			return
 		}
+		slog.Info("HomeID local credentials saved", "device", req.Device)
 		v.client.Close()
 		delete(s.setupState.sessions, req.Session)
 		w.WriteHeader(204)
 	case "/api/homeid/cancel":
+		slog.Info("HomeID setup canceled")
 		if v := s.setupState.sessions[req.Session]; v != nil {
 			v.client.Close()
 			delete(s.setupState.sessions, req.Session)

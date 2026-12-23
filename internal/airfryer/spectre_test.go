@@ -1,16 +1,19 @@
 package airfryer
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/Steve-N-com/MQTTFryer/internal/config"
@@ -39,6 +42,11 @@ func TestCondorChallenge(t *testing.T) {
 	}
 }
 func TestEncryptedReadAndStop(t *testing.T) {
+	var logs bytes.Buffer
+	before := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	defer slog.SetDefault(before)
+
 	key, _ := parseKey("00112233445566778899aabbccddeeff")
 	var writes int
 	expected, _ := credentials("PhilipsCondor MTIzNDU2Nzg=", "Zml4dHVyZS1pZA==", "Zml4dHVyZS1zZWNyZXQ=")
@@ -88,6 +96,20 @@ func TestEncryptedReadAndStop(t *testing.T) {
 	if writes != 1 {
 		t.Fatalf("expected one write, got %d", writes)
 	}
+	if e = a.Command(context.Background(), "fixture-private-command", "fixture-private-payload"); e == nil {
+		t.Fatal("unknown command accepted")
+	}
+	for _, secret := range []string{d.ClientID, d.ClientSecret, d.EncryptionKey, expected, "MTIzNDU2Nzg=", "fixture-private-command", "fixture-private-payload"} {
+		if strings.Contains(logs.String(), secret) {
+			t.Fatal("device secret leaked")
+		}
+	}
+	for _, event := range []string{"device HTTP request", "device HTTP response", "status=401", "device authentication challenge received", "device state read", "device command rejected", "device command accepted"} {
+		if !strings.Contains(logs.String(), event) {
+			t.Errorf("missing event %q", event)
+		}
+	}
+
 }
 func TestTLSCertificatePin(t *testing.T) {
 	s := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, `{"status":"idle"}`) }))

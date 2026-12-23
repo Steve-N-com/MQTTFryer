@@ -2,9 +2,12 @@ package mqtt
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -65,6 +68,7 @@ func signal(c chan struct{}) {
 }
 func Run(ctx context.Context, c config.Config, monitor *Monitor) {
 	monitor.Reset()
+	slog.Info("MQTT worker starting", "broker", c.MQTT.Host, "port", c.MQTT.Port, "tls", c.MQTT.TLS, "qos", c.MQTT.QoS, "devices", len(c.Devices))
 	workers := make([]*worker, 0, len(c.Devices))
 	for _, d := range c.Devices {
 		workers = append(workers, &worker{d.Defaults(), make(chan struct{}, 1), make(chan command, 1)})
@@ -78,40 +82,63 @@ func Run(ctx context.Context, c config.Config, monitor *Monitor) {
 	opts.SetConnectionLostHandler(func(_ paho.Client, _ error) {
 		if ctx.Err() == nil {
 			monitor.connected(false)
+			slog.Warn("MQTT connection lost; reconnecting")
 		}
 	})
+	opts.SetConnectionAttemptHandler(func(_ *url.URL, tlsCfg *tls.Config) *tls.Config {
+		slog.Info("MQTT broker connection attempt")
+		return tlsCfg
+	})
+	opts.SetReconnectingHandler(func(_ paho.Client, _ *paho.ClientOptions) { slog.Info("MQTT reconnect attempt") })
 	opts.SetOnConnectHandler(func(client paho.Client) {
 		if ctx.Err() != nil {
 			return
 		}
 		monitor.connected(true)
+		slog.Info("MQTT connected")
 		client.Publish(prefix+"/bridge/available", c.MQTT.QoS, true, "online")
+		watchSubscription := func(t paho.Token, device, command string) {
+			if !t.WaitTimeout(2*time.Second) || t.Error() != nil {
+				slog.Warn("MQTT subscription failed or timed out", "device", device, "command", command)
+			} else {
+				slog.Info("MQTT subscribed", "device", device, "command", command)
+			}
+		}
 		for _, w := range workers {
 			w := w
 			base := prefix + "/" + w.cfg.Key()
-			client.Subscribe(base+"/refresh", c.MQTT.QoS, func(_ paho.Client, m paho.Message) {
+			t := client.Subscribe(base+"/refresh", c.MQTT.QoS, func(_ paho.Client, m paho.Message) {
 				if ctx.Err() == nil && !m.Retained() {
+					slog.Info("MQTT refresh received", "device", w.cfg.Key())
 					signal(w.refresh)
+				} else {
+					slog.Info("MQTT refresh ignored", "device", w.cfg.Key(), "retained", m.Retained())
 				}
 			})
+			go watchSubscription(t, w.cfg.Key(), "refresh")
 			if w.cfg.AllowCommands {
 				for _, name := range []string{"pause", "stop", "set_temperature", "set_duration_seconds"} {
 					name := name
-					client.Subscribe(base+"/"+name, c.MQTT.QoS, func(_ paho.Client, m paho.Message) {
+					t := client.Subscribe(base+"/"+name, c.MQTT.QoS, func(_ paho.Client, m paho.Message) {
 						if ctx.Err() != nil || m.Retained() || m.Duplicate() || len(m.Payload()) > 16 || ((name == "pause" || name == "stop") && len(m.Payload()) != 0) {
+							slog.Warn("MQTT command ignored", "device", w.cfg.Key(), "command", name, "retained", m.Retained(), "duplicate", m.Duplicate())
 							return
 						}
 						select {
 						case w.commands <- command{name, string(m.Payload())}:
+							slog.Info("MQTT command queued", "device", w.cfg.Key(), "command", name)
 						default:
+							slog.Warn("MQTT command dropped; queue full", "device", w.cfg.Key(), "command", name)
 						}
 					})
+					go watchSubscription(t, w.cfg.Key(), name)
 				}
 			}
 			signal(w.refresh)
 		}
 	})
 	client := paho.NewClient(opts)
+	slog.Info("MQTT connecting")
 	client.Connect()
 	var wg sync.WaitGroup
 	publish := func(topic, payload string, retain bool) {
@@ -119,13 +146,16 @@ func Run(ctx context.Context, c config.Config, monitor *Monitor) {
 			return
 		}
 		t := client.Publish(prefix+"/"+topic, c.MQTT.QoS, retain, payload)
-		t.WaitTimeout(2 * time.Second)
+		if !t.WaitTimeout(2*time.Second) || t.Error() != nil {
+			slog.Warn("MQTT publish failed or timed out", "topic", topic)
+		}
 	}
 	for _, w := range workers {
 		wg.Add(1)
 		go func(w *worker) { defer wg.Done(); w.run(ctx, monitor, publish) }(w)
 	}
 	<-ctx.Done()
+	slog.Info("MQTT worker stopping")
 	wg.Wait()
 	for _, w := range workers {
 		publish(w.cfg.Key()+"/available", "offline", true)
@@ -133,12 +163,17 @@ func Run(ctx context.Context, c config.Config, monitor *Monitor) {
 	publish("bridge/available", "offline", true)
 	client.Disconnect(300)
 	monitor.connected(false)
+	slog.Info("MQTT disconnected")
 }
 
 func (w *worker) run(ctx context.Context, m *Monitor, publish func(string, string, bool)) {
 	base := w.cfg.Key() + "/"
+	logger := slog.With("device", w.cfg.Key())
+	logger.Info("device worker starting", "host", w.cfg.Host, "port", w.cfg.Port, "scheme", w.cfg.Scheme, "idle_seconds", w.cfg.IdleSeconds, "cooking_seconds", w.cfg.CookingSeconds, "retry_seconds", w.cfg.RetrySeconds, "commands_enabled", w.cfg.AllowCommands)
+	defer logger.Info("device worker stopped")
 	adapter, e := airfryer.NewSpectre(w.cfg)
 	if e != nil {
+		logger.Warn("device adapter initialization failed", "reason", e.Error())
 		failure := DeviceStatus{Error: e.Error(), Updated: time.Now()}
 		m.set(w.cfg.Key(), failure)
 		for {
@@ -152,6 +187,7 @@ func (w *worker) run(ctx context.Context, m *Monitor, publish func(string, strin
 		}
 	}
 	defer adapter.Close()
+	online := false
 	interval := time.Duration(w.cfg.IdleSeconds) * time.Second
 	for {
 		if ctx.Err() != nil {
@@ -163,11 +199,17 @@ func (w *worker) run(ctx context.Context, m *Monitor, publish func(string, strin
 		}
 		state := DeviceStatus{State: s, Updated: time.Now()}
 		if e != nil {
+			online = false
 			state.Error = e.Error()
 			publish(base+"available", "offline", true)
 			interval = time.Duration(w.cfg.RetrySeconds) * time.Second
+			logger.Warn("device offline; retry scheduled", "retry_seconds", w.cfg.RetrySeconds)
 		} else {
 			publishState(base, s, publish)
+			if !online {
+				logger.Info("device online")
+			}
+			online = true
 			interval = time.Duration(w.cfg.IdleSeconds) * time.Second
 			if s.Active() {
 				interval = time.Duration(w.cfg.CookingSeconds) * time.Second
@@ -182,6 +224,7 @@ func (w *worker) run(ctx context.Context, m *Monitor, publish func(string, strin
 		case <-timer.C:
 		case <-w.refresh:
 			timer.Stop()
+			logger.Info("device refresh requested")
 		case cmd := <-w.commands:
 			timer.Stop()
 			if ctx.Err() != nil {

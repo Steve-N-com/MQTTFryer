@@ -42,18 +42,24 @@ func main() {
 		return
 	}
 	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
+	slog.SetDefault(logger)
+	logger.Info("MQTTFryer starting")
 	store, err := config.Open(*dir)
 	if err != nil {
 		logger.Error("configuration could not be loaded")
 		os.Exit(1)
 	}
 	cfg := store.Get()
+	logger.Info("configuration loaded", "writable", store.Writable(), "devices", len(cfg.Devices), "web_listen", cfg.Web.Listen, "web_locked", cfg.Web.PasswordHash == "")
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 	monitor := &mqtt.Monitor{}
 	srv := &http.Server{Addr: cfg.Web.Listen, Handler: &web.Server{Store: store, Monitor: monitor}, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 90 * time.Second}
 	done := make(chan error, 1)
-	go func() { done <- srv.ListenAndServe() }()
+	go func() {
+		logger.Info("web listener starting", "address", srv.Addr)
+		done <- srv.ListenAndServe()
+	}()
 	var cancel context.CancelFunc
 	var finished chan struct{}
 	start := func(c config.Config) {
@@ -69,6 +75,7 @@ loop:
 	for {
 		select {
 		case <-ctx.Done():
+			logger.Info("shutdown requested")
 			break loop
 		case err := <-done:
 			if err != http.ErrServerClosed {
@@ -77,7 +84,13 @@ loop:
 			break loop
 		case <-ticker.C:
 			next := store.Get()
-			if !reflect.DeepEqual(next.MQTT, cfg.MQTT) || !reflect.DeepEqual(next.Devices, cfg.Devices) {
+			mqttChanged := next.MQTT != cfg.MQTT
+			devicesChanged := !reflect.DeepEqual(next.Devices, cfg.Devices)
+			if next.Web.Listen != cfg.Web.Listen {
+				logger.Warn("web listener change requires restart")
+			}
+			if mqttChanged || devicesChanged {
+				logger.Info("reloading MQTT and device configuration", "mqtt_changed", mqttChanged, "devices_changed", devicesChanged)
 				cancel()
 				<-finished
 				start(next)
@@ -86,9 +99,14 @@ loop:
 			cfg = next
 		}
 	}
+	logger.Info("MQTTFryer shutting down")
 	cancel()
 	<-finished
 	shutdownCtx, stopShutdown := context.WithTimeout(context.Background(), 5*time.Second)
 	defer stopShutdown()
-	_ = srv.Shutdown(shutdownCtx)
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		logger.Warn("web graceful shutdown timed out or failed")
+		_ = srv.Close()
+	}
+	logger.Info("MQTTFryer stopped")
 }

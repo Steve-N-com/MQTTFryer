@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"golang.org/x/crypto/bcrypt"
+	"log/slog"
 	"net"
 	"os"
 	"path/filepath"
@@ -188,6 +189,7 @@ func Open(dir string) (*Store, error) {
 		if err = os.WriteFile(path, data, 0600); err != nil {
 			return nil, fmt.Errorf("cannot create config: %w", err)
 		}
+		slog.Info("default configuration created")
 		b = data
 	} else if err != nil {
 		return nil, err
@@ -261,7 +263,14 @@ func (s *Store) Provision(key, id, secret, aes string) error {
 	return errors.New("unknown device")
 }
 
-func (s *Store) updateSecrets(c Config, secrets Secrets) error {
+func (s *Store) updateSecrets(c Config, secrets Secrets) (err error) {
+	stage := "validation"
+	defer func() {
+		if err != nil {
+			slog.Warn("configuration update rejected", "stage", stage)
+		}
+	}()
+
 	if !s.writable {
 		return errors.New("configuration directory is read-only")
 	}
@@ -321,10 +330,12 @@ func (s *Store) updateSecrets(c Config, secrets Secrets) error {
 	if err := c.Validate(); err != nil {
 		return err
 	}
+	stage = "encode"
 	b, err := yaml.Marshal(c)
 	if err != nil {
 		return err
 	}
+	stage = "persist"
 	dir := filepath.Dir(s.path)
 	f, err := os.CreateTemp(dir, ".config-")
 	if err != nil {
@@ -349,6 +360,35 @@ func (s *Store) updateSecrets(c Config, secrets Secrets) error {
 	if err = os.Rename(f.Name(), s.path); err != nil {
 		return err
 	}
+	logConfigChange(s.cfg, c)
 	s.cfg = c
 	return nil
+}
+
+// Log only field-change indicators, counts, and configured device labels, never
+// a configuration object or error returned by a parser or filesystem.
+func logConfigChange(old, next Config) {
+	slog.Info("configuration saved", "mqtt_changed", old.MQTT != next.MQTT,
+		"mqtt_credentials_changed", old.MQTT.Username != next.MQTT.Username || old.MQTT.Password != next.MQTT.Password,
+		"web_changed", old.Web != next.Web,
+		"web_credentials_changed", old.Web.Username != next.Web.Username || old.Web.PasswordHash != next.Web.PasswordHash,
+		"web_restart_required", old.Web.Listen != next.Web.Listen, "devices", len(next.Devices))
+	previous := map[string]Device{}
+	for _, d := range old.Devices {
+		previous[d.Key()] = d
+	}
+	for _, d := range next.Devices {
+		p, exists := previous[d.Key()]
+		if !exists {
+			slog.Info("device configuration added", "device", d.Key())
+		} else if p != d {
+			slog.Info("device configuration changed", "device", d.Key(),
+				"endpoint_changed", p.Host != d.Host || p.Port != d.Port || p.Scheme != d.Scheme,
+				"credentials_changed", p.ClientID != d.ClientID || p.ClientSecret != d.ClientSecret || p.EncryptionKey != d.EncryptionKey || p.CertificateSHA256 != d.CertificateSHA256)
+		}
+		delete(previous, d.Key())
+	}
+	for k := range previous {
+		slog.Info("device configuration removed", "device", k)
+	}
 }
