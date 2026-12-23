@@ -1,14 +1,76 @@
 name: Docker
 on:
+  pull_request:
   push:
     tags: ['v*']
   workflow_dispatch:
 permissions:
   contents: read
-  packages: write
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
-  publish:
+  verify:
     runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@v4.4.0
+      - uses: docker/setup-buildx-action@v4.4.1
+      - name: Build native test image
+        uses: docker/build-push-action@v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: mqttfryer:ci
+      - name: Smoke test container
+        run: |
+          docker run --rm mqttfryer:ci -h
+          docker run --rm --entrypoint id mqttfryer:ci | grep 'uid=10001'
+          config_dir=$(mktemp -d)
+          chmod 755 "$config_dir"
+          sed 's/127.0.0.1:8080/0.0.0.0:8080/' config.example.yaml > "$config_dir/config.yaml"
+          chmod 644 "$config_dir/config.yaml"
+          docker run -d --name mqttfryer-ci -p 127.0.0.1:18080:8080 -v "$config_dir:/config:ro" mqttfryer:ci
+          trap 'docker logs mqttfryer-ci; docker rm -f mqttfryer-ci' EXIT
+          for i in {1..15}; do
+            if curl -fsS http://127.0.0.1:18080/healthz; then exit 0; fi
+            sleep 1
+          done
+          exit 1
+      - name: Export test image
+        if: github.event_name == 'pull_request'
+        run: docker save mqttfryer:ci | gzip > /tmp/mqttfryer-test-amd64.tar.gz
+      - uses: actions/upload-artifact@v7.0.2
+        if: github.event_name == 'pull_request'
+        with:
+          name: mqttfryer-test-amd64
+          path: /tmp/mqttfryer-test-amd64.tar.gz
+          retention-days: 7
+          if-no-files-found: error
+          compression-level: 0
+      - name: Verify multi-platform build
+        uses: docker/build-push-action@v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64,linux/arm/v7
+          outputs: type=oci,dest=/tmp/mqttfryer-oci.tar
+      - uses: actions/upload-artifact@v7.0.2
+        if: github.event_name == 'pull_request'
+        with:
+          name: mqttfryer-test-multiarch-oci
+          path: /tmp/mqttfryer-oci.tar
+          retention-days: 7
+          if-no-files-found: error
+  publish:
+    needs: verify
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -19,17 +81,9 @@ jobs:
         id: image
         env:
           REPOSITORY: ${{ github.repository }}
-          REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
-          SHA: ${{ github.sha }}
-        run: |
-          tag="sha-${SHA:0:12}"
-          if [[ "$REF_TYPE" == tag && "$REF_NAME" == v* ]]; then
-            tag="$REF_NAME"
-          fi
-          echo "tag=ghcr.io/${REPOSITORY,,}:$tag" >> "$GITHUB_OUTPUT"
+        run: echo "tag=ghcr.io/${REPOSITORY,,}:$REF_NAME" >> "$GITHUB_OUTPUT"
       - uses: docker/login-action@v4.8.0
-        if: startsWith(github.ref, 'refs/tags/v')
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -38,5 +92,5 @@ jobs:
         with:
           context: .
           platforms: linux/amd64,linux/arm64,linux/arm/v7
-          push: ${{ startsWith(github.ref, 'refs/tags/v') }}
+          push: true
           tags: ${{ steps.image.outputs.tag }}

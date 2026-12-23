@@ -1,0 +1,165 @@
+package web
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"mime"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Steve-N-com/MQTTFryer/internal/discovery"
+	"github.com/Steve-N-com/MQTTFryer/internal/homeid"
+)
+
+type setupSession struct {
+	client     *homeid.Client
+	expires    time.Time
+	appliances []homeid.Appliance
+}
+type setupState struct {
+	mu        sync.Mutex
+	sessions  map[string]*setupSession
+	lastStart time.Time
+}
+
+func (s *Server) setup(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" {
+		http.Error(w, "method not allowed", 405)
+		return
+	}
+	media, _, e := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if e != nil || media != "application/json" || r.Header.Get("X-MQTTFryer-Config") != "1" || strings.EqualFold(r.Header.Get("Sec-Fetch-Site"), "cross-site") || !s.Store.Writable() {
+		http.Error(w, "setup requires writable configuration and same-origin request", 403)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 8192)
+	var req struct {
+		Email   string
+		Code    string
+		Session string
+		Index   int
+		Device  string
+	}
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if dec.Decode(&req) != nil || dec.Decode(new(any)) != io.EOF {
+		http.Error(w, "invalid setup request", 400)
+		return
+	}
+	respond := func(x any) { w.Header().Set("Content-Type", "application/json"); _ = json.NewEncoder(w).Encode(x) }
+	if r.URL.Path == "/api/discover" {
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		defer cancel()
+		devices, e := discovery.Scan(ctx)
+		if e != nil {
+			http.Error(w, "LAN discovery unavailable", 502)
+			return
+		}
+		respond(devices)
+		return
+	}
+	// One authenticated administrator can only have one cloud setup in flight.
+	s.setupState.mu.Lock()
+	defer s.setupState.mu.Unlock()
+	now := time.Now()
+	for k, v := range s.setupState.sessions {
+		if now.After(v.expires) {
+			v.client.Close()
+			delete(s.setupState.sessions, k)
+		}
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 75*time.Second)
+	defer cancel()
+	switch r.URL.Path {
+	case "/api/homeid/start":
+		if now.Sub(s.setupState.lastStart) < 30*time.Second {
+			http.Error(w, "wait before requesting another code", 429)
+			return
+		}
+		s.setupState.lastStart = now
+		for k, v := range s.setupState.sessions {
+			v.client.Close()
+			delete(s.setupState.sessions, k)
+		}
+		c := homeid.New()
+		if e := c.Start(ctx, strings.TrimSpace(req.Email)); e != nil {
+			c.Close()
+			http.Error(w, e.Error(), 502)
+			return
+		}
+		id := homeid.Nonce()
+		s.setupState.sessions = map[string]*setupSession{id: {client: c, expires: now.Add(5 * time.Minute)}}
+		// Expire even if the administrator closes the browser and never returns.
+		time.AfterFunc(5*time.Minute, func() {
+			s.setupState.mu.Lock()
+			defer s.setupState.mu.Unlock()
+			if session := s.setupState.sessions[id]; session != nil {
+				session.client.Close()
+				delete(s.setupState.sessions, id)
+			}
+		})
+		respond(map[string]string{"session": id})
+	case "/api/homeid/verify":
+		v := s.setupState.sessions[req.Session]
+		if v == nil || v.appliances != nil {
+			http.Error(w, "setup expired or already verified", 400)
+			return
+		}
+		list, e := v.client.Finish(ctx, strings.TrimSpace(req.Code))
+		if e != nil {
+			v.client.Close()
+			delete(s.setupState.sessions, req.Session)
+			http.Error(w, e.Error(), 502)
+			return
+		}
+		v.appliances = list
+		// Tokens are no longer needed once registry lookup completes.
+		v.client.Close()
+		type item struct {
+			Label       string `json:"label"`
+			Model       string `json:"model"`
+			Firmware    string `json:"firmware"`
+			Credentials bool   `json:"credentials"`
+		}
+		items := []item{}
+		for _, a := range list {
+			c := a.Credentials()
+			name := a.Name
+			if name == "" {
+				name = a.FriendlyName
+			}
+			items = append(items, item{name, a.Model, a.Firmware, c.ID != "" && c.Secret != ""})
+		}
+		respond(items)
+	case "/api/homeid/apply":
+		v := s.setupState.sessions[req.Session]
+		if v == nil || req.Index < 0 || req.Index >= len(v.appliances) {
+			http.Error(w, "setup selection expired or invalid", 400)
+			return
+		}
+		a := v.appliances[req.Index]
+		c := a.Credentials()
+		if c.ID == "" || c.Secret == "" {
+			http.Error(w, "no local credentials; manual setup required", 400)
+			return
+		}
+		if e := s.Store.Provision(req.Device, c.ID, c.Secret, c.Key); e != nil {
+			http.Error(w, e.Error(), 400)
+			return
+		}
+		v.client.Close()
+		delete(s.setupState.sessions, req.Session)
+		w.WriteHeader(204)
+	case "/api/homeid/cancel":
+		if v := s.setupState.sessions[req.Session]; v != nil {
+			v.client.Close()
+			delete(s.setupState.sessions, req.Session)
+		}
+		w.WriteHeader(204)
+	default:
+		http.NotFound(w, r)
+	}
+}

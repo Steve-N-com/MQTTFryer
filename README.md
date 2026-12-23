@@ -2,11 +2,11 @@
 
 A standalone Go bridge from compatible Philips Airfryers to MQTT. GPL-3.0.
 
-**Experimental: local SPECTRE API for HD9285/HD9280/HD9255, tested with simulated HTTP/TLS appliances only. No physical appliance or firmware compatibility has been verified.** Cloud-only firmware, automatic discovery and HomeID sign-in are not implemented. Remote heating and setting changes are deliberately unsupported pending hardware verification.
+**Experimental: local SPECTRE API for HD9285/HD9280/HD9255, tested with simulated HTTP/TLS appliances only. No physical appliance or firmware compatibility has been verified.** LAN discovery, HomeID credential import and non-start settings are also experimental. Cloud-only firmware is not supported. Remote heating is deliberately unsupported pending hardware verification.
 
 ## Quick start
 
-1. Pair the Airfryer with HomeID, obtain its own local PhilipsCondor client ID and secret (base64) through an authorized credential export, and determine its local address from your router. See the [upstream integration](https://github.com/renaudallard/homeassistant_philips_homeid) for firmware-specific credential setup; not all firmware exposes local credentials. Never post credentials or raw device data in an issue.
+1. Pair the Airfryer with HomeID, determine its local address from your router, or use LAN discovery in the web interface. Retrieve local credentials through the experimental HomeID setup or obtain the device’s own PhilipsCondor client ID and secret (base64) through an authorized credential export. See the [upstream integration](https://github.com/renaudallard/homeassistant_philips_homeid) for firmware-specific credential setup; not all firmware exposes local credentials. Never post credentials or raw device data in an issue.
 2. Copy `config.example.yaml` to `config/config.yaml`. Configure your MQTT broker and add an entry from the commented device example.
 3. Build the image: `docker compose build`. Generate an admin bcrypt hash without passing the password as a command argument:
 
@@ -24,7 +24,17 @@ A standalone Go bridge from compatible Philips Airfryers to MQTT. GPL-3.0.
 
 Use HTTP for SPECTRE firmware that requires AES-CBC encryption; configure the 16-byte hexadecimal appliance AES key. If the device supports the authenticated `/di/v1/products/0/security` exchange, the optional `allow_http_key_exchange: true` retrieves it into memory. This legacy exchange sends the key over HTTP without transport authentication: use only on an isolated, trusted LAN and leave disabled otherwise. This does not bypass device authentication. HTTPS uses normal certificate validation, or an explicitly configured SHA-256 fingerprint of the appliance's verified certificate for self-signed devices. Never blindly trust an unknown certificate. The local protocol uses the manufacturer's legacy encryption and is not equivalent to modern authenticated TLS. No automatic downgrade from HTTPS occurs.
 
-Credentials are stored only in the mounted configuration, not in source or logs. For web setup, enter the device location/name and secrets in the masked inputs. You can also edit the file directly. Leaving secret inputs blank preserves them; changing a device endpoint clears the old local credentials unless replacement credentials are supplied. A read-only directory permits viewing but not editing. Use a directory mount rather than a single-file bind mount for atomic saves. Web saves hot-reload MQTT and devices; changing the web listener or editing the file externally requires restart. Password changes take effect immediately.
+Credentials are stored only in the mounted configuration, not in source or logs. For web setup, add a device with its location/name and endpoint using the graphical forms, then enter secrets in the masked inputs or use HomeID setup. You can also edit the file directly. Leaving secret inputs blank preserves them; use the clear checkbox to explicitly remove a stored secret. Changing a device endpoint clears the old local credentials unless replacement credentials are supplied. A read-only directory permits viewing but not editing. Use a directory mount rather than a single-file bind mount for atomic saves. Web saves hot-reload MQTT and devices; changing the web listener or editing the file externally requires restart. Password changes take effect immediately.
+
+## HomeID setup and LAN discovery
+
+1. Pair the device in the official HomeID app and complete any account registration and consent there.
+2. In the web interface, use **Discover on LAN** or enter the device's address manually. Discovery searches mDNS HTTP/HTTPS advertisements for known SPECTRE models. Verify the advertised address independently; results are unauthenticated. On Linux, Docker host networking may be needed for multicast: remove the port mapping and add `network_mode: host` to the compose service, keeping the web listener on loopback where possible.
+3. Save the device configuration. Configure HTTPS certificate trust or legacy HTTP key handling as described above.
+4. Choose the saved device in **HomeID credential setup**, request an email code, and verify it locally. Select the corresponding appliance and save its local credentials. The bridge uses HomeID's public mobile OAuth client and PKCE, authenticating directly with the vendor. Only per-device credentials are written to the configuration; email, OTP and cloud tokens are held briefly in memory and discarded. No account data is transmitted to MQTT.
+5. Check the bridge status. If the cloud does not return local credentials or authentication fails, use manual credential setup. Firmware that exposes only a cloud relay, or requires account/device migration, is not supported by this implementation. Do not send account passwords, OTPs, keys or unredacted logs in public issues.
+
+Discovery and HomeID sign-in are optional and only available in writable mode. There is no continuous cloud connection. The HomeID APIs are unofficial and may change independently of this project.
 
 ## MQTT topics
 
@@ -44,9 +54,11 @@ Base: `<topic_prefix>/<location>/<name>`. The default prefix is `airfryer`. Ever
 | `drawer_open` | true / false when reported |
 | `refresh` | command: request immediate poll (non-retained) |
 | `pause`, `stop` | experimental empty-payload commands; require `allow_commands: true` |
+| `set_temperature` | experimental integer target in current device unit (40–200 °C or 104–392 °F) |
+| `set_duration_seconds` | experimental duration, 60–3600 seconds in whole minutes |
 | `command_result` | non-retained accepted/rejected result, not a physical confirmation |
 
-Pause/stop first read current device state. Start, resume, keep-warm and temperature/duration changes are intentionally not implemented; control is disabled by default. Never rely on this integration as a safety mechanism. Use the appliance's physical controls when necessary. Retained commands and messages marked duplicate are ignored. Commands are not retried automatically.
+Pause/stop and setting commands first read current device state. Settings are restricted to idle/setting states and the current reported temperature unit. Start, resume and keep-warm are intentionally not implemented; control is disabled by default. Never rely on this integration as a safety mechanism. Use the appliance's physical controls when necessary. Retained commands and messages marked duplicate are ignored. Commands are not retried automatically.
 
 The bridge publishes `<topic_prefix>/bridge/available` using an MQTT last will. Device availability goes offline on connection or authentication failure. If the bridge crashes, device retained values may remain until it restarts; consult bridge availability. Use unique MQTT client IDs for separately deployed bridge instances. Idle/cooking/retry polling is configurable in seconds per device.
 
@@ -61,6 +73,6 @@ go test -race ./...
 go build ./cmd/mqttfryer
 ```
 
-The CI workflow runs on PRs and pushes to main. Tagged releases build multi-architecture images for GHCR. This project has no cloud runtime dependency or telemetry. Keep runtime config, credential exports and unsanitized logs out of Git.
+The CI workflow runs on PRs and pushes to main. The Docker workflow builds and smoke-tests the native image and verifies the amd64, arm64 and arm/v7 build on PRs. PR runs retain a native Docker image (load with `docker load -i mqttfryer-test-amd64.tar.gz`) and a multi-platform OCI archive as temporary Actions artifacts. Only v-prefixed tags publish to GHCR after verification. This project has no cloud runtime dependency or telemetry. Keep runtime config, credential exports and unsanitized logs out of Git.
 
 See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

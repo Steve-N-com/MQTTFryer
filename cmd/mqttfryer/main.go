@@ -51,7 +51,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 	monitor := &mqtt.Monitor{}
-	srv := &http.Server{Addr: cfg.Web.Listen, Handler: &web.Server{Store: store, Monitor: monitor}, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 20 * time.Second}
+	srv := &http.Server{Addr: cfg.Web.Listen, Handler: &web.Server{Store: store, Monitor: monitor}, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 90 * time.Second}
 	done := make(chan error, 1)
 	go func() { done <- srv.ListenAndServe() }()
 	var cancel context.CancelFunc

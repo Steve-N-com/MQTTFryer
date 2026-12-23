@@ -17,8 +17,9 @@ import (
 var page string
 
 type Server struct {
-	Store   *config.Store
-	Monitor *mqtt.Monitor
+	Store      *config.Store
+	Monitor    *mqtt.Monitor
+	setupState setupState
 }
 
 func secureEqual(a, b string) bool { return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1 }
@@ -47,6 +48,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch r.URL.Path {
+	case "/api/discover", "/api/homeid/start", "/api/homeid/verify", "/api/homeid/apply", "/api/homeid/cancel":
+		s.setup(w, r)
+		return
 	case "/api/status":
 		if r.Method != "GET" {
 			http.Error(w, "method not allowed", 405)

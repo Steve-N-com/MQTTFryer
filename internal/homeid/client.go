@@ -1,0 +1,322 @@
+// Package homeid implements experimental, one-time credential provisioning.
+// Public OAuth client parameters and protocol adapted from Philips HomeID for
+// Home Assistant; see THIRD_PARTY_NOTICES.md.
+package homeid
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/cookiejar"
+	"net/url"
+	"regexp"
+	"strings"
+	"time"
+)
+
+const apiKey = "4_JGZWlP8eQHpEqkvQElolbA" // public mobile application identifier
+const clientID = "-u6aTznrxp9_9e_0a57CpvEG"
+const redirectURI = "com.philips.ka.oneka.app.prod://oauthredirect"
+const scope = "openid profile email DI.Account.read DI.AccountProfile.read DI.AccountGeneralConsent.read DI.GeneralConsent.read subscriptions consent profile_extended DI.AccountSubscription.read"
+
+var modelPattern = regexp.MustCompile(`(?i)HD(9285|9280|928X|9255)`)
+
+type Client struct {
+	http                 *http.Client
+	auth, backend, iot   string
+	email, vtoken, token string
+}
+type Credentials struct {
+	ID     string `json:"client_id"`
+	Secret string `json:"client_secret"`
+	Key    string `json:"encryption_key"`
+}
+type Appliance struct {
+	ID           string          `json:"id"`
+	Model        string          `json:"ctn"`
+	Name         string          `json:"name"`
+	FriendlyName string          `json:"friendlyName"`
+	ModelName    string          `json:"model"`
+	Firmware     string          `json:"firmwareVersion"`
+	ClientID     string          `json:"clientId"`
+	ClientSecret string          `json:"clientSecret"`
+	Local        json.RawMessage `json:"localCredentials"`
+}
+
+func (a Appliance) Credentials() Credentials {
+	c := Credentials{ID: a.ClientID, Secret: a.ClientSecret}
+	if len(a.Local) > 0 {
+		raw := a.Local
+		if raw[0] == '"' {
+			var s string
+			if json.Unmarshal(raw, &s) == nil {
+				raw = []byte(s)
+			}
+		}
+		var parsed Credentials
+		if json.Unmarshal(raw, &parsed) == nil && parsed.ID != "" && parsed.Secret != "" {
+			c = parsed
+		}
+	}
+	return c
+}
+func (a Appliance) Supported() bool {
+	return modelPattern.MatchString(a.Model + " " + a.ModelName + " " + a.Name + " " + a.FriendlyName)
+}
+func New() *Client {
+	jar, _ := cookiejar.New(nil)
+	return &Client{http: &http.Client{Timeout: 12 * time.Second, Jar: jar, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, auth: "https://cdc.accounts.home.id", backend: "https://www.backend.vbs.versuni.com", iot: "https://prod.eu-da.iot.versuni.com/api/da"}
+}
+func Nonce() string {
+	b := make([]byte, 32)
+	if _, e := rand.Read(b); e != nil {
+		panic("secure randomness unavailable")
+	}
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+func (c *Client) request(ctx context.Context, method, endpoint, contentType string, body io.Reader, bearer bool) ([]byte, string, error) {
+	req, e := http.NewRequestWithContext(ctx, method, endpoint, body)
+	if e != nil {
+		return nil, "", errors.New("invalid HomeID request")
+	}
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	req.Header.Set("Accept", "application/json")
+	if bearer {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	if strings.HasPrefix(endpoint, c.backend+"/") {
+		req.Header.Set("Accept", "application/vnd.oneka.v2.0+json")
+		req.Header.Set("Accept-Language", "en-GB")
+		req.Header.Set("User-Agent", "HomeID/8.16.0 (com.philips.ka.oneka.app; build:8160001; Android 14)")
+		req.Header.Set("X-USER-AGENT", "Android 14;8.16.0")
+	}
+	resp, e := c.http.Do(req)
+	if e != nil {
+		return nil, "", errors.New("HomeID request failed")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return nil, resp.Header.Get("Location"), nil
+	}
+	if resp.StatusCode != 200 {
+		return nil, "", fmt.Errorf("HomeID request returned HTTP %d", resp.StatusCode)
+	}
+	b, e := io.ReadAll(io.LimitReader(resp.Body, 2<<20+1))
+	if e != nil || len(b) > 2<<20 {
+		return nil, "", errors.New("invalid HomeID response")
+	}
+	return b, "", nil
+}
+func (c *Client) form(ctx context.Context, path string, vals url.Values, out any) error {
+	vals.Set("apiKey", apiKey)
+	vals.Set("format", "json")
+	b, _, e := c.request(ctx, "POST", c.auth+path, "application/x-www-form-urlencoded", strings.NewReader(vals.Encode()), false)
+	if e != nil {
+		return e
+	}
+	if json.Unmarshal(b, out) != nil {
+		return errors.New("invalid HomeID response")
+	}
+	return nil
+}
+func (c *Client) Start(ctx context.Context, email string) error {
+	if len(email) > 254 || !strings.Contains(email, "@") {
+		return errors.New("enter an existing HomeID email address")
+	}
+	var res struct {
+		ErrorCode *int   `json:"errorCode"`
+		VToken    string `json:"vToken"`
+	}
+	if e := c.form(ctx, "/accounts.auth.otp.email.sendCode", url.Values{"email": {email}}, &res); e != nil {
+		return e
+	}
+	if res.ErrorCode == nil || *res.ErrorCode != 0 || res.VToken == "" {
+		return errors.New("HomeID did not send a code")
+	}
+	c.email, c.vtoken = email, res.VToken
+	return nil
+}
+func (c *Client) Finish(ctx context.Context, code string) ([]Appliance, error) {
+	var res struct {
+		ErrorCode *int `json:"errorCode"`
+		Session   struct {
+			Value string `json:"cookieValue"`
+		} `json:"sessionInfo"`
+	}
+	if len(code) < 4 || len(code) > 12 || c.vtoken == "" {
+		return nil, errors.New("invalid or expired verification code")
+	}
+	if e := c.form(ctx, "/accounts.auth.otp.email.login", url.Values{"email": {c.email}, "code": {code}, "vToken": {c.vtoken}}, &res); e != nil {
+		return nil, e
+	}
+	if res.ErrorCode == nil || *res.ErrorCode != 0 || res.Session.Value == "" {
+		return nil, errors.New("HomeID rejected the code; check registration and consent in the official app")
+	}
+	c.email, c.vtoken = "", ""
+	verifier, state := Nonce(), Nonce()
+	hash := sha256.Sum256([]byte(verifier))
+	issuer := c.auth + "/oidc/op/v1.0/" + apiKey
+	q := url.Values{"client_id": {clientID}, "response_type": {"code"}, "redirect_uri": {redirectURI}, "scope": {scope}, "state": {state}, "code_challenge": {base64.RawURLEncoding.EncodeToString(hash[:])}, "code_challenge_method": {"S256"}, "prompt": {"none"}}
+	_, loc, e := c.request(ctx, "GET", issuer+"/authorize?"+q.Encode(), "", nil, false)
+	if e != nil {
+		return nil, e
+	}
+	u, e := url.Parse(loc)
+	if e != nil || u.Query().Get("context") == "" {
+		return nil, errors.New("HomeID authorization context missing")
+	}
+	var ticket struct {
+		Value string `json:"gmidTicket"`
+	}
+	if e = c.form(ctx, "/socialize.getIDs", url.Values{"includeTicket": {"true"}}, &ticket); e != nil || ticket.Value == "" {
+		return nil, errors.New("HomeID authorization ticket missing")
+	}
+	q = url.Values{"context": {u.Query().Get("context")}, "login_token": {res.Session.Value}, "gmidTicket": {ticket.Value}, "client_id": {clientID}}
+	_, loc, e = c.request(ctx, "GET", issuer+"/authorize/continue?"+q.Encode(), "", nil, false)
+	if e != nil {
+		return nil, e
+	}
+	u, e = url.Parse(loc)
+	if e != nil || u.Scheme != "com.philips.ka.oneka.app.prod" || u.Host != "oauthredirect" || u.Query().Get("state") != state || u.Query().Get("code") == "" {
+		return nil, errors.New("HomeID authorization redirect did not match; use official app to complete consent")
+	}
+	q = url.Values{"client_id": {clientID}, "grant_type": {"authorization_code"}, "redirect_uri": {redirectURI}, "code": {u.Query().Get("code")}, "code_verifier": {verifier}}
+	b, _, e := c.request(ctx, "POST", issuer+"/token", "application/x-www-form-urlencoded", strings.NewReader(q.Encode()), false)
+	if e != nil {
+		return nil, e
+	}
+	var tokens struct {
+		Access string `json:"access_token"`
+	}
+	if json.Unmarshal(b, &tokens) != nil || tokens.Access == "" {
+		return nil, errors.New("HomeID access token unavailable")
+	}
+	c.token = tokens.Access
+	return c.appliances(ctx)
+}
+func decodeList(b []byte) ([]Appliance, error) {
+	var list []Appliance
+	if json.Unmarshal(b, &list) == nil {
+		return list, nil
+	}
+	var obj struct {
+		Devices  []Appliance
+		Data     []Appliance
+		Items    []Appliance
+		Embedded struct {
+			Item []Appliance `json:"item"`
+		} `json:"_embedded"`
+	}
+	if json.Unmarshal(b, &obj) != nil {
+		return nil, errors.New("invalid device registry")
+	}
+	for _, v := range [][]Appliance{obj.Devices, obj.Data, obj.Items, obj.Embedded.Item} {
+		if v != nil {
+			return v, nil
+		}
+	}
+	return nil, errors.New("device registry unavailable")
+}
+
+// Never send a bearer token to a URL on a different origin, even if a cloud
+// response contains a link to it.
+func (c *Client) backendLink(link string) (string, error) {
+	base, _ := url.Parse(c.backend + "/api/")
+	u, e := url.Parse(strings.Split(link, "{")[0])
+	if e != nil || link == "" {
+		return "", errors.New("invalid HomeID link")
+	}
+	if strings.HasPrefix(link, "/") && !strings.HasPrefix(link, "//") {
+		u, _ = url.Parse(c.backend + "/api" + link)
+	}
+	u = base.ResolveReference(u)
+	if u.Scheme != base.Scheme || u.Host != base.Host || u.User != nil {
+		return "", errors.New("unexpected HomeID link origin")
+	}
+	return u.String(), nil
+}
+func (c *Client) backendDevices(ctx context.Context) ([]Appliance, error) {
+	b, _, e := c.request(ctx, "GET", c.backend+"/.well-known/tenant/oneka", "", nil, false)
+	if e != nil {
+		return nil, e
+	}
+	var discovery struct {
+		Profile string `json:"profileUrl"`
+	}
+	if json.Unmarshal(b, &discovery) != nil {
+		return nil, errors.New("invalid HomeID discovery")
+	}
+	endpoint, e := c.backendLink(discovery.Profile)
+	if e != nil {
+		return nil, e
+	}
+	b, _, e = c.request(ctx, "GET", endpoint, "", nil, true)
+	if e != nil {
+		return nil, e
+	}
+	var profile struct {
+		Embedded struct {
+			Appliances struct {
+				Embedded struct {
+					Item []Appliance `json:"item"`
+				} `json:"_embedded"`
+			} `json:"userAppliances"`
+		} `json:"_embedded"`
+		Links struct {
+			Appliances struct {
+				Href string `json:"href"`
+			} `json:"userAppliances"`
+		} `json:"_links"`
+	}
+	if json.Unmarshal(b, &profile) != nil {
+		return nil, errors.New("invalid HomeID profile")
+	}
+	if len(profile.Embedded.Appliances.Embedded.Item) > 0 {
+		return profile.Embedded.Appliances.Embedded.Item, nil
+	}
+	endpoint, e = c.backendLink(profile.Links.Appliances.Href)
+	if e != nil {
+		return nil, e
+	}
+	u, _ := url.Parse(endpoint)
+	q := u.Query()
+	q.Set("includeSkippedPairing", "true")
+	u.RawQuery = q.Encode()
+	b, _, e = c.request(ctx, "GET", u.String(), "", nil, true)
+	if e != nil {
+		return nil, e
+	}
+	return decodeList(b)
+}
+func (c *Client) appliances(ctx context.Context) ([]Appliance, error) {
+	list, e := c.backendDevices(ctx)
+	b, _, iotErr := c.request(ctx, "GET", c.iot+"/user/self/device", "", nil, true)
+	if iotErr == nil {
+		var other []Appliance
+		other, iotErr = decodeList(b)
+		if iotErr == nil {
+			list = append(list, other...)
+		}
+	}
+	if e != nil && iotErr != nil {
+		return nil, errors.New("HomeID device registries unavailable; use manual local credentials")
+	}
+	filtered := []Appliance{}
+	for _, a := range list {
+		if a.Supported() || (a.Model == "" && a.ModelName == "" && a.Credentials().ID != "" && a.Credentials().Secret != "") {
+			filtered = append(filtered, a)
+		}
+	}
+	return filtered, nil
+}
+
+// Close discards the temporary cloud session. No account tokens go to disk.
+func (c *Client) Close() { c.token, c.email, c.vtoken = "", "", ""; c.http.CloseIdleConnections() }

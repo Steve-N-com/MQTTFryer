@@ -95,14 +95,14 @@ func Run(ctx context.Context, c config.Config, monitor *Monitor) {
 				}
 			})
 			if w.cfg.AllowCommands {
-				for _, name := range []string{"pause", "stop"} {
+				for _, name := range []string{"pause", "stop", "set_temperature", "set_duration_seconds"} {
 					name := name
 					client.Subscribe(base+"/"+name, c.MQTT.QoS, func(_ paho.Client, m paho.Message) {
-						if ctx.Err() != nil || m.Retained() || m.Duplicate() || len(m.Payload()) != 0 {
+						if ctx.Err() != nil || m.Retained() || m.Duplicate() || len(m.Payload()) > 16 || ((name == "pause" || name == "stop") && len(m.Payload()) != 0) {
 							return
 						}
 						select {
-						case w.commands <- command{name, ""}:
+						case w.commands <- command{name, string(m.Payload())}:
 						default:
 						}
 					})

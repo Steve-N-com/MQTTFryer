@@ -115,3 +115,44 @@ func TestMalformedCiphertext(t *testing.T) {
 		t.Fatal("bad data accepted")
 	}
 }
+
+func TestSettingCommands(t *testing.T) {
+	var writes []string
+	status := "idle"
+	svr := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "PUT" {
+			b, _ := io.ReadAll(r.Body)
+			writes = append(writes, string(b))
+		}
+		fmt.Fprintf(w, `{"status":%q,"temp_unit":false}`, status)
+	}))
+	defer svr.Close()
+	d := fixtureConfig(t, svr)
+	d.AllowCommands = true
+	d.EncryptionKey = ""
+	a, e := NewSpectre(d)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer a.Close()
+	for _, x := range []struct{ name, value string }{{"set_temperature", "180"}, {"set_duration_seconds", "600"}} {
+		if e = a.Command(context.Background(), x.name, x.value); e != nil {
+			t.Fatal(e)
+		}
+	}
+	if len(writes) != 2 || writes[0] != `{"status":"setting","temp":180,"temp_unit":false}` || writes[1] != `{"status":"setting","temp_unit":false,"time":600}` {
+		t.Fatalf("unexpected writes: %v", writes)
+	}
+	for _, x := range []struct{ name, value string }{{"set_temperature", "201"}, {"set_duration_seconds", "61"}, {"start", ""}, {"resume", ""}} {
+		if e = a.Command(context.Background(), x.name, x.value); e == nil {
+			t.Fatal("unsafe or malformed command accepted")
+		}
+	}
+	status = "cooking"
+	if a.Command(context.Background(), "set_temperature", "180") == nil {
+		t.Fatal("settings changed during cooking")
+	}
+	if len(writes) != 2 {
+		t.Fatal("unexpected write")
+	}
+}

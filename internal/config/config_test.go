@@ -82,3 +82,25 @@ func TestDeviceSecretsAndRedaction(t *testing.T) {
 		t.Fatal("credentials reused for changed host")
 	}
 }
+
+func TestProvisionOnlySelectedDevice(t *testing.T) {
+	s, e := Open(t.TempDir())
+	if e != nil {
+		t.Fatal(e)
+	}
+	c := s.Get()
+	c.Devices = []Device{{Location: "kitchen", Name: "fixture", Host: "192.0.2.10"}, {Location: "other", Name: "fixture", Host: "192.0.2.11"}}
+	if e = s.Update(c); e != nil {
+		t.Fatal(e)
+	}
+	if e = s.Provision("kitchen/fixture", "aWQ=", "c2VjcmV0", ""); e != nil {
+		t.Fatal(e)
+	}
+	c = s.Get()
+	if c.Devices[0].ClientID != "aWQ=" || c.Devices[1].ClientID != "" {
+		t.Fatal("wrong device provisioned")
+	}
+	if e = s.Provision("missing", "aWQ=", "c2VjcmV0", ""); e == nil {
+		t.Fatal("unknown device accepted")
+	}
+}

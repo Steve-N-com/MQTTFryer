@@ -55,3 +55,27 @@ func TestConfigSecretsAreWriteOnly(t *testing.T) {
 		t.Fatalf("expected CSRF rejection, got %d", out.Code)
 	}
 }
+
+func TestSetupRequiresAuthenticationAndCSRF(t *testing.T) {
+	store, _ := config.Open(t.TempDir())
+	pw := "fixture-admin-password"
+	if e := store.UpdateSecrets(store.Get(), config.Secrets{WebPassword: &pw}); e != nil {
+		t.Fatal(e)
+	}
+	s := &Server{Store: store}
+	for _, path := range []string{"/api/discover", "/api/homeid/start", "/api/homeid/verify", "/api/homeid/apply", "/api/homeid/cancel"} {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader("{}"))
+		out := httptest.NewRecorder()
+		s.ServeHTTP(out, req)
+		if out.Code != 401 {
+			t.Fatalf("%s without auth: %d", path, out.Code)
+		}
+		req = httptest.NewRequest(http.MethodPost, path, strings.NewReader("{}"))
+		req.SetBasicAuth("admin", pw)
+		out = httptest.NewRecorder()
+		s.ServeHTTP(out, req)
+		if out.Code != 403 {
+			t.Fatalf("%s without CSRF: %d", path, out.Code)
+		}
+	}
+}

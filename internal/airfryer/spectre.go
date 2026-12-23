@@ -19,6 +19,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -236,29 +237,64 @@ func (s *Spectre) Read(ctx context.Context) (State, error) {
 	return State{Available: true, Status: raw.Status, Temperature: raw.Temp, CurrentTemperature: raw.CurTemp, DurationSeconds: raw.Time, RemainingSeconds: raw.CurTime, Fahrenheit: raw.TempUnit, Preset: raw.Preset, DrawerOpen: raw.DrawerOpen}, nil
 }
 func (s *Spectre) Command(ctx context.Context, name, value string) error {
-	if !s.cfg.AllowCommands || strings.TrimSpace(value) != "" {
+	if !s.cfg.AllowCommands {
 		return ErrUnsupported
 	}
-	var status string
-	switch name {
-	case "pause":
-		status = "pause"
-	case "stop":
-		status = "standby"
-	default:
+	if name != "pause" && name != "stop" && name != "set_temperature" && name != "set_duration_seconds" {
+		return ErrUnsupported
+	}
+	if (name == "pause" || name == "stop") && strings.TrimSpace(value) != "" {
 		return ErrUnsupported
 	}
 	state, e := s.Read(ctx)
 	if e != nil {
 		return e
 	}
-	if !state.Active() {
-		return errors.New("appliance is not in an active state")
+	payload := map[string]any{}
+	switch name {
+	case "pause", "stop":
+		if !state.Active() {
+			return errors.New("appliance is not in an active state")
+		}
+		if name == "pause" {
+			if state.Status != "cooking" {
+				return errors.New("appliance is not cooking")
+			}
+			payload["status"] = "pause"
+		} else {
+			payload["status"] = "standby"
+		}
+	case "set_temperature", "set_duration_seconds":
+		// Restrict writes to the idle/setting states and never send a heating command.
+		if state.Status != "idle" && state.Status != "setting" {
+			return errors.New("settings require idle or setting state")
+		}
+		if state.Fahrenheit == nil {
+			return errors.New("unknown appliance temperature unit")
+		}
+		n, e := strconv.Atoi(strings.TrimSpace(value))
+		if e != nil {
+			return errors.New("setting must be an integer")
+		}
+		payload["status"] = "setting"
+		payload["temp_unit"] = *state.Fahrenheit
+		if name == "set_temperature" {
+			min, max := 40, 200
+			if *state.Fahrenheit {
+				min, max = 104, 392
+			}
+			if n < min || n > max {
+				return errors.New("temperature outside conservative supported range")
+			}
+			payload["temp"] = n
+		} else {
+			if n < 60 || n > 3600 || n%60 != 0 {
+				return errors.New("duration must be 60–3600 seconds in whole minutes")
+			}
+			payload["time"] = n
+		}
 	}
-	if name == "pause" && state.Status != "cooking" {
-		return errors.New("appliance is not cooking")
-	}
-	body, _ := json.Marshal(map[string]string{"status": status})
+	body, _ := json.Marshal(payload)
 	reply, e := s.request(ctx, http.MethodPut, body)
 	if e != nil {
 		return e

@@ -237,6 +237,31 @@ func (s *Store) Update(c Config) error { return s.UpdateSecrets(c, Secrets{}) }
 func (s *Store) UpdateSecrets(c Config, secrets Secrets) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.updateSecrets(c, secrets)
+}
+
+// Provision updates only the selected saved device, atomically.
+func (s *Store) Provision(key, id, secret, aes string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c := s.cfg
+	c.Devices = append([]Device{}, c.Devices...)
+	for _, d := range c.Devices {
+		if d.Key() == key {
+			if d.Host == "" {
+				return errors.New("configure the local address first")
+			}
+			values := DeviceSecrets{ClientID: &id, ClientSecret: &secret}
+			if aes != "" {
+				values.EncryptionKey = &aes
+			}
+			return s.updateSecrets(c, Secrets{Devices: map[string]DeviceSecrets{key: values}})
+		}
+	}
+	return errors.New("unknown device")
+}
+
+func (s *Store) updateSecrets(c Config, secrets Secrets) error {
 	if !s.writable {
 		return errors.New("configuration directory is read-only")
 	}
