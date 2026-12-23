@@ -47,6 +47,7 @@ type Appliance struct {
 	ClientID     string          `json:"clientId"`
 	ClientSecret string          `json:"clientSecret"`
 	Local        json.RawMessage `json:"localCredentials"`
+	IoT          bool            `json:"-"`
 }
 
 func (a Appliance) Credentials() Credentials {
@@ -234,7 +235,7 @@ func (c *Client) backendLink(link string) (string, error) {
 	if e != nil || link == "" {
 		return "", errors.New("invalid HomeID link")
 	}
-	if strings.HasPrefix(link, "/") && !strings.HasPrefix(link, "//") {
+	if strings.HasPrefix(link, "/") && !strings.HasPrefix(link, "//") && !strings.HasPrefix(link, "/api/") {
 		u, _ = url.Parse(c.backend + "/api" + link)
 	}
 	u = base.ResolveReference(u)
@@ -303,6 +304,9 @@ func (c *Client) appliances(ctx context.Context) ([]Appliance, error) {
 		var other []Appliance
 		other, iotErr = decodeList(b)
 		if iotErr == nil {
+			for i := range other {
+				other[i].IoT = true
+			}
 			list = append(list, other...)
 		}
 	}
@@ -316,6 +320,36 @@ func (c *Client) appliances(ctx context.Context) ([]Appliance, error) {
 		}
 	}
 	return filtered, nil
+}
+
+// MigrationCredentials requests local credentials through the vendor's migration
+// endpoint. Call only after explicit user confirmation for the selected IoT device.
+func (c *Client) MigrationCredentials(ctx context.Context, a Appliance) (Credentials, error) {
+	if c.token == "" || !a.IoT || a.ID == "" || !a.Supported() {
+		return Credentials{}, errors.New("migration lookup unavailable")
+	}
+	q := url.Values{}
+	if a.Model != "" {
+		q.Set("ctn", a.Model)
+	}
+	body, _ := json.Marshal(map[string]any{"sourceAppId": "com.philips.ka.oneka.app", "deviceIds": []string{a.ID}})
+	b, _, e := c.request(ctx, "POST", c.iot+"/user/self/device-migration?"+q.Encode(), "application/json", strings.NewReader(string(body)), true)
+	if e != nil {
+		return Credentials{}, e
+	}
+	list, e := decodeList(b)
+	if e != nil {
+		return Credentials{}, e
+	}
+	for _, candidate := range list {
+		if candidate.ID == a.ID {
+			v := candidate.Credentials()
+			if v.ID != "" && v.Secret != "" {
+				return v, nil
+			}
+		}
+	}
+	return Credentials{}, errors.New("migration endpoint did not return matching local credentials")
 }
 
 // Close discards the temporary cloud session. No account tokens go to disk.

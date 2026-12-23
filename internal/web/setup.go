@@ -37,11 +37,12 @@ func (s *Server) setup(w http.ResponseWriter, r *http.Request) {
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 8192)
 	var req struct {
-		Email   string
-		Code    string
-		Session string
-		Index   int
-		Device  string
+		Email     string
+		Code      string
+		Session   string
+		Index     int
+		Device    string
+		Migration bool
 	}
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
@@ -116,13 +117,22 @@ func (s *Server) setup(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		v.appliances = list
-		// Tokens are no longer needed once registry lookup completes.
-		v.client.Close()
+		// Keep tokens in memory only until apply/cancel or expiry when a migration lookup is available.
+		hasMigration := false
+		for _, a := range list {
+			if a.IoT && a.ID != "" && a.Supported() {
+				hasMigration = true
+			}
+		}
+		if !hasMigration {
+			v.client.Close()
+		}
 		type item struct {
 			Label       string `json:"label"`
 			Model       string `json:"model"`
 			Firmware    string `json:"firmware"`
 			Credentials bool   `json:"credentials"`
+			Migration   bool   `json:"migration"`
 		}
 		items := []item{}
 		for _, a := range list {
@@ -131,7 +141,7 @@ func (s *Server) setup(w http.ResponseWriter, r *http.Request) {
 			if name == "" {
 				name = a.FriendlyName
 			}
-			items = append(items, item{name, a.Model, a.Firmware, c.ID != "" && c.Secret != ""})
+			items = append(items, item{name, a.Model, a.Firmware, c.ID != "" && c.Secret != "", a.IoT && a.ID != "" && a.Supported()})
 		}
 		respond(items)
 	case "/api/homeid/apply":
@@ -140,8 +150,26 @@ func (s *Server) setup(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "setup selection expired or invalid", 400)
 			return
 		}
+		targetOK := false
+		for _, d := range s.Store.Get().Devices {
+			if d.Key() == req.Device && d.Host != "" {
+				targetOK = true
+			}
+		}
+		if !targetOK {
+			http.Error(w, "configure the target device and local address first", 400)
+			return
+		}
 		a := v.appliances[req.Index]
 		c := a.Credentials()
+		if (c.ID == "" || c.Secret == "") && req.Migration {
+			var e error
+			c, e = v.client.MigrationCredentials(ctx, a)
+			if e != nil {
+				http.Error(w, e.Error(), 502)
+				return
+			}
+		}
 		if c.ID == "" || c.Secret == "" {
 			http.Error(w, "no local credentials; manual setup required", 400)
 			return

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -78,5 +79,35 @@ func TestProvisioning(t *testing.T) {
 		if c.token != "" || c.email != "" || c.vtoken != "" {
 			t.Fatal("session not discarded")
 		}
+	}
+}
+
+func TestMigrationCredentialLookup(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "POST" || r.URL.Path != "/user/self/device-migration" || r.URL.Query().Get("ctn") != "HD9285" || r.Header.Get("Authorization") != "Bearer fixture-token" {
+			t.Error("wrong migration request")
+		}
+		var body struct {
+			IDs []string `json:"deviceIds"`
+			App string   `json:"sourceAppId"`
+		}
+		if json.NewDecoder(r.Body).Decode(&body) != nil || len(body.IDs) != 1 || body.IDs[0] != "fixture-id" || body.App != "com.philips.ka.oneka.app" {
+			t.Error("wrong request selection")
+		}
+		fmt.Fprint(w, `[{"id":"other","localCredentials":{"client_id":"d3Jvbmc=","client_secret":"d3Jvbmc="}},{"id":"fixture-id","localCredentials":{"client_id":"aWQ=","client_secret":"c2VjcmV0"}}]`)
+	}))
+	defer srv.Close()
+	c := New()
+	defer c.Close()
+	c.iot = srv.URL
+	c.token = "fixture-token"
+	a := Appliance{ID: "fixture-id", Model: "HD9285", IoT: true}
+	result, e := c.MigrationCredentials(context.Background(), a)
+	if e != nil || result.ID != "aWQ=" {
+		t.Fatalf("invalid result %v", e)
+	}
+	a.IoT = false
+	if _, e = c.MigrationCredentials(context.Background(), a); e == nil {
+		t.Fatal("accepted non-IoT appliance")
 	}
 }
