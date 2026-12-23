@@ -21,10 +21,15 @@ func TestProvisioning(t *testing.T) {
 		case strings.HasSuffix(p, "sendCode"):
 			fmt.Fprint(w, `{"errorCode":0,"vToken":"fixture-token"}`)
 		case strings.HasSuffix(p, "email.login"):
-			if err := r.ParseForm(); err != nil || r.Form.Get("targetEnv") != "mobile" || r.Form.Get("vToken") != "fixture-token" || r.Form.Get("code") != "123456" {
+			if err := r.ParseForm(); err != nil || r.Form.Get("vToken") != "fixture-token" || r.Form.Get("code") != "123456" {
 				t.Error("incorrect OTP verification form")
 			}
-			fmt.Fprint(w, `{"errorCode":0,"sessionInfo":{"cookieValue":"fixture-session"}}`)
+			// Simulate the API's environment-specific response formats.
+			if r.Form.Get("targetEnv") == "browser" {
+				fmt.Fprint(w, `{"errorCode":0,"sessionInfo":{"cookieValue":"fixture-session"}}`)
+			} else {
+				fmt.Fprint(w, `{"errorCode":0,"sessionInfo":{"sessionToken":"fixture-mobile","sessionSecret":"fixture-secret"}}`)
+			}
 		case strings.HasSuffix(p, "/authorize"):
 			state = r.URL.Query().Get("state")
 			challenge = r.URL.Query().Get("code_challenge")
@@ -33,6 +38,9 @@ func TestProvisioning(t *testing.T) {
 		case strings.HasSuffix(p, "getIDs"):
 			fmt.Fprint(w, `{"gmidTicket":"fixture-ticket"}`)
 		case strings.HasSuffix(p, "/authorize/continue"):
+			if q := r.URL.Query(); q.Get("login_token") != "fixture-session" || q.Get("gmidTicket") != "fixture-ticket" || q.Get("context") != "fixture-context" {
+				t.Error("incorrect browser session or authorization context")
+			}
 			if mismatch {
 				state = "wrong"
 			}
@@ -122,7 +130,10 @@ func TestOTPVerificationDiagnostics(t *testing.T) {
 		{"registration pending", `{"errorCode":206001,"errorMessage":"fixture-private-value"}`, "error 206001"},
 		{"verification pending", `{"errorCode":206002,"errorMessage":"fixture-private-value"}`, "error 206002"},
 		{"unknown rejection", `{"errorCode":403123,"errorMessage":"fixture-private-value"}`, "error 403123"},
-		{"success without session", `{"errorCode":0,"errorMessage":"fixture-private-value"}`, "accepted the code (error 0) but returned no session token"},
+		{"success without session", `{"errorCode":0,"errorMessage":"fixture-private-value"}`, "sessionInfo present: false; mobile session token present: false"},
+		{"mobile session", `{"errorCode":0,"sessionInfo":{"sessionToken":"fixture-private-value","sessionSecret":"fixture-private-value"}}`, "sessionInfo present: true; mobile session token present: true"},
+		{"top-level mobile token", `{"errorCode":0,"sessionToken":"fixture-private-value"}`, "sessionInfo present: false; mobile session token present: true"},
+		{"empty browser session", `{"errorCode":0,"sessionInfo":{"cookieValue":""}}`, "sessionInfo present: true; mobile session token present: false"},
 		{"missing status", `{"errorMessage":"fixture-private-value"}`, "did not include an error code"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

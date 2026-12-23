@@ -169,23 +169,29 @@ func otpError(stage string, code *int) error {
 func (c *Client) Finish(ctx context.Context, code string) ([]Appliance, error) {
 	var res struct {
 		ErrorCode *int `json:"errorCode"`
-		Session   struct {
+		Session   *struct {
 			Value string `json:"cookieValue"`
+			Token string `json:"sessionToken"`
 		} `json:"sessionInfo"`
+		Token string `json:"sessionToken"`
 	}
 	if len(code) < 4 || len(code) > 12 || c.vtoken == "" {
 		return nil, errors.New("invalid or expired verification code")
 	}
-	if e := c.form(ctx, "/accounts.auth.otp.email.login", url.Values{"email": {c.email}, "code": {code}, "vToken": {c.vtoken}, "targetEnv": {"mobile"}}, &res); e != nil {
+	// The passive browser OIDC flow consumes a login cookie, not the mobile
+	// SDK's sessionToken/sessionSecret pair. Request the matching environment.
+	if e := c.form(ctx, "/accounts.auth.otp.email.login", url.Values{"email": {c.email}, "code": {code}, "vToken": {c.vtoken}, "targetEnv": {"browser"}}, &res); e != nil {
 		return nil, e
 	}
 	if e := otpError("code verification", res.ErrorCode); e != nil {
 		return nil, e
 	}
-	if res.Session.Value == "" {
-		return nil, errors.New("HomeID accepted the code (error 0) but returned no session token; login response format is unsupported")
-	}
 	c.email, c.vtoken = "", ""
+	if res.Session == nil || res.Session.Value == "" {
+		// Report only fixed field-presence flags, never tokens or raw responses.
+		mobile := res.Token != "" || (res.Session != nil && res.Session.Token != "")
+		return nil, fmt.Errorf("HomeID accepted the code (error 0) but returned no browser session cookie (sessionInfo present: %t; mobile session token present: %t)", res.Session != nil, mobile)
+	}
 	verifier, state := Nonce(), Nonce()
 	hash := sha256.Sum256([]byte(verifier))
 	issuer := c.auth + "/oidc/op/v1.0/" + apiKey
