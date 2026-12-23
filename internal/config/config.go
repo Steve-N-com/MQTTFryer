@@ -1,10 +1,15 @@
 package config
 
 import (
+	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"golang.org/x/crypto/bcrypt"
+	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -22,17 +27,29 @@ type MQTT struct {
 	TLS         bool   `yaml:"tls" json:"tls"`
 }
 type Web struct {
-	Listen                  string `yaml:"listen" json:"listen"`
-	Username                string `yaml:"username" json:"username"`
-	PasswordHash            string `yaml:"password_hash" json:"-"`
-	AllowInsecureLocalSetup bool   `yaml:"allow_insecure_local_setup" json:"allow_insecure_local_setup"`
+	Listen       string `yaml:"listen" json:"listen"`
+	Username     string `yaml:"username" json:"username"`
+	PasswordHash string `yaml:"password_hash" json:"-"`
 }
 type Device struct {
-	Name     string `yaml:"name" json:"name"`
-	Location string `yaml:"location" json:"location"`
-	Host     string `yaml:"host" json:"host"`
-	Model    string `yaml:"model" json:"model"`
-	Adapter  string `yaml:"adapter" json:"adapter"`
+	Name                 string `yaml:"name" json:"name"`
+	Location             string `yaml:"location" json:"location"`
+	Host                 string `yaml:"host" json:"host"`
+	Model                string `yaml:"model" json:"model"`
+	Adapter              string `yaml:"adapter" json:"adapter"`
+	Scheme               string `yaml:"scheme" json:"scheme"`
+	Port                 int    `yaml:"port" json:"port"`
+	ProductID            int    `yaml:"product_id" json:"product_id"`
+	ProtocolVersion      int    `yaml:"protocol_version" json:"protocol_version"`
+	ClientID             string `yaml:"client_id" json:"-"`
+	ClientSecret         string `yaml:"client_secret" json:"-"`
+	EncryptionKey        string `yaml:"encryption_key" json:"-"`
+	AllowHTTPKeyExchange bool   `yaml:"allow_http_key_exchange" json:"allow_http_key_exchange"`
+	CertificateSHA256    string `yaml:"certificate_sha256" json:"certificate_sha256"`
+	IdleSeconds          int    `yaml:"idle_seconds" json:"idle_seconds"`
+	CookingSeconds       int    `yaml:"cooking_seconds" json:"cooking_seconds"`
+	RetrySeconds         int    `yaml:"retry_seconds" json:"retry_seconds"`
+	AllowCommands        bool   `yaml:"allow_commands" json:"allow_commands"`
 }
 type Config struct {
 	MQTT    MQTT     `yaml:"mqtt" json:"mqtt"`
@@ -43,6 +60,38 @@ type Config struct {
 func Default() Config {
 	return Config{MQTT: MQTT{Host: "localhost", Port: 1883, TopicPrefix: "airfryer", ClientID: "mqttfryer", QoS: 1}, Web: Web{Listen: "127.0.0.1:8080", Username: "admin"}, Devices: []Device{}}
 }
+func (d Device) Key() string { return d.Location + "/" + d.Name }
+func (d Device) Defaults() Device {
+	if d.Adapter == "" {
+		d.Adapter = "spectre"
+	}
+	if d.Scheme == "" {
+		d.Scheme = "http"
+	}
+	if d.Port == 0 {
+		if d.Scheme == "https" {
+			d.Port = 443
+		} else {
+			d.Port = 80
+		}
+	}
+	if d.ProductID == 0 {
+		d.ProductID = 1
+	}
+	if d.ProtocolVersion == 0 {
+		d.ProtocolVersion = 1
+	}
+	if d.IdleSeconds == 0 {
+		d.IdleSeconds = 60
+	}
+	if d.CookingSeconds == 0 {
+		d.CookingSeconds = 5
+	}
+	if d.RetrySeconds == 0 {
+		d.RetrySeconds = 30
+	}
+	return d
+}
 func (c Config) Validate() error {
 	if c.MQTT.Host == "" || c.MQTT.Port < 1 || c.MQTT.Port > 65535 || c.MQTT.QoS > 2 {
 		return errors.New("invalid MQTT settings")
@@ -50,8 +99,23 @@ func (c Config) Validate() error {
 	if c.MQTT.TopicPrefix == "" || strings.ContainsAny(c.MQTT.TopicPrefix, "+#") {
 		return errors.New("invalid MQTT topic prefix")
 	}
-	if c.Web.Listen == "" {
+	if _, port, err := net.SplitHostPort(c.Web.Listen); err != nil || port == "" {
 		return errors.New("web listen address required")
+	}
+	if c.Web.Username == "" {
+		return errors.New("web username required")
+	}
+	if c.Web.PasswordHash != "" {
+		if _, err := bcrypt.Cost([]byte(c.Web.PasswordHash)); err != nil {
+			return errors.New("web password_hash must be bcrypt; use -hash-password")
+		}
+	}
+	if c.MQTT.ClientID == "" || strings.ContainsAny(c.MQTT.Host, "/\\@?# ") || strings.Trim(c.MQTT.TopicPrefix, "/") == "" {
+		return errors.New("invalid MQTT host, client ID or prefix")
+	}
+	_, port, _ := net.SplitHostPort(c.Web.Listen)
+	if n, e := strconv.Atoi(port); e != nil || n < 1 || n > 65535 {
+		return errors.New("invalid web port")
 	}
 	seen := map[string]bool{}
 	for _, d := range c.Devices {
@@ -59,10 +123,47 @@ func (c Config) Validate() error {
 			return errors.New("invalid device location or name")
 		}
 		key := d.Location + "/" + d.Name
+		if d.Location == "bridge" {
+			return errors.New("bridge is a reserved device location")
+		}
 		if seen[key] {
 			return fmt.Errorf("duplicate device %s", key)
 		}
 		seen[key] = true
+		d = d.Defaults()
+		if d.Adapter != "spectre" {
+			return fmt.Errorf("unsupported adapter for %s", key)
+		}
+		if d.Scheme != "http" && d.Scheme != "https" {
+			return errors.New("device scheme must be http or https")
+		}
+		if strings.ContainsAny(d.Host, "/\\@?# ") || d.Port < 1 || d.Port > 65535 || d.ProductID < 1 || d.ProtocolVersion < 1 {
+			return errors.New("invalid device endpoint")
+		}
+		for _, seconds := range []int{d.IdleSeconds, d.CookingSeconds, d.RetrySeconds} {
+			if seconds < 2 || seconds > 86400 {
+				return errors.New("poll intervals must be 2–86400 seconds")
+			}
+		}
+		for _, v := range []string{d.ClientID, d.ClientSecret} {
+			if v != "" {
+				if b, e := base64.StdEncoding.DecodeString(v); e != nil || len(b) == 0 {
+					return errors.New("invalid base64 device credentials")
+				}
+			}
+		}
+		if d.EncryptionKey != "" {
+			b, e := hex.DecodeString(d.EncryptionKey)
+			if e != nil || (len(b) != 16 && (len(b) != 17 || b[0] != 0)) {
+				return errors.New("invalid encryption key")
+			}
+		}
+		if d.CertificateSHA256 != "" {
+			b, e := hex.DecodeString(d.CertificateSHA256)
+			if e != nil || len(b) != 32 {
+				return errors.New("invalid certificate fingerprint")
+			}
+		}
 	}
 	return nil
 }
@@ -112,12 +213,28 @@ func probeWritable(dir string) bool {
 	_ = os.Remove(name)
 	return true
 }
-func (s *Store) Get() Config    { s.mu.RLock(); defer s.mu.RUnlock(); return s.cfg }
+func (s *Store) Get() Config {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	c := s.cfg
+	c.Devices = append([]Device{}, c.Devices...)
+	return c
+}
 func (s *Store) Writable() bool { s.mu.RLock(); defer s.mu.RUnlock(); return s.writable }
-func (s *Store) Update(c Config) error {
-	if err := c.Validate(); err != nil {
-		return err
-	}
+
+type DeviceSecrets struct {
+	ClientID      *string `json:"client_id"`
+	ClientSecret  *string `json:"client_secret"`
+	EncryptionKey *string `json:"encryption_key"`
+}
+type Secrets struct {
+	MQTTPassword *string                  `json:"mqtt_password"`
+	WebPassword  *string                  `json:"web_password"`
+	Devices      map[string]DeviceSecrets `json:"devices"`
+}
+
+func (s *Store) Update(c Config) error { return s.UpdateSecrets(c, Secrets{}) }
+func (s *Store) UpdateSecrets(c Config, secrets Secrets) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.writable {
@@ -126,6 +243,59 @@ func (s *Store) Update(c Config) error {
 	// API updates must never overwrite stored secrets with redacted JSON fields.
 	c.MQTT.Password = s.cfg.MQTT.Password
 	c.Web.PasswordHash = s.cfg.Web.PasswordHash
+	if secrets.MQTTPassword != nil {
+		c.MQTT.Password = *secrets.MQTTPassword
+	}
+	if secrets.WebPassword != nil {
+		if len(*secrets.WebPassword) < 12 || len(*secrets.WebPassword) > 72 {
+			return errors.New("web password must be 12–72 bytes")
+		}
+		hash, e := bcrypt.GenerateFromPassword([]byte(*secrets.WebPassword), bcrypt.DefaultCost)
+		if e != nil {
+			return errors.New("password hashing failed")
+		}
+		c.Web.PasswordHash = string(hash)
+	}
+	old := map[string]Device{}
+	for _, d := range s.cfg.Devices {
+		old[d.Key()] = d
+	}
+	for i := range c.Devices {
+		d := &c.Devices[i]
+		p := old[d.Key()]
+		if p.Host != d.Host || p.Scheme != d.Scheme || p.Port != d.Port || p.CertificateSHA256 != d.CertificateSHA256 {
+			p = Device{}
+		}
+		d.ClientID = p.ClientID
+		d.ClientSecret = p.ClientSecret
+		d.EncryptionKey = p.EncryptionKey
+		if v, ok := secrets.Devices[d.Key()]; ok {
+			if v.ClientID != nil {
+				d.ClientID = *v.ClientID
+			}
+			if v.ClientSecret != nil {
+				d.ClientSecret = *v.ClientSecret
+			}
+			if v.EncryptionKey != nil {
+				d.EncryptionKey = *v.EncryptionKey
+			}
+		}
+	}
+	for key := range secrets.Devices {
+		found := false
+		for _, d := range c.Devices {
+			if d.Key() == key {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return errors.New("unknown device for credential update")
+		}
+	}
+	if err := c.Validate(); err != nil {
+		return err
+	}
 	b, err := yaml.Marshal(c)
 	if err != nil {
 		return err

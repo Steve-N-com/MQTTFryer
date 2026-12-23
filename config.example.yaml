@@ -11,5 +11,24 @@ web:
   listen: "127.0.0.1:8080"
   username: "admin"
   password_hash: ""
-  allow_insecure_local_setup: false
 devices: []
+# Example device (fill in your own local credentials privately):
+# devices:
+#   - location: kitchen
+#     name: fryer
+#     model: HD9285
+#     adapter: spectre
+#     host: ""
+#     scheme: http
+#     port: 80
+#     protocol_version: 1
+#     product_id: 1
+#     client_id: ""
+#     client_secret: ""
+#     encryption_key: ""
+#     allow_http_key_exchange: false
+#     certificate_sha256: ""
+#     idle_seconds: 60
+#     cooking_seconds: 5
+#     retry_seconds: 30
+#     allow_commands: false

@@ -54,3 +54,31 @@ func TestSecretPreservation(t *testing.T) {
 		t.Fatal("secret lost")
 	}
 }
+
+func TestDeviceSecretsAndRedaction(t *testing.T) {
+	s, e := Open(t.TempDir())
+	if e != nil {
+		t.Fatal(e)
+	}
+	c := s.Get()
+	c.Devices = []Device{{Name: "fryer", Location: "test", Host: "localhost"}}
+	id := "aWQ="
+	secret := "c2VjcmV0"
+	key := "00112233445566778899aabbccddeeff"
+	if e = s.UpdateSecrets(c, Secrets{Devices: map[string]DeviceSecrets{"test/fryer": {ClientID: &id, ClientSecret: &secret, EncryptionKey: &key}}}); e != nil {
+		t.Fatal(e)
+	}
+	c = s.Get()
+	c.Devices[0].Name = "changed"
+	if s.Get().Devices[0].Name != "fryer" {
+		t.Fatal("store shares slice")
+	}
+	c = s.Get()
+	c.Devices[0].Host = "new-host"
+	if e = s.Update(c); e != nil {
+		t.Fatal(e)
+	}
+	if s.Get().Devices[0].ClientSecret != "" {
+		t.Fatal("credentials reused for changed host")
+	}
+}

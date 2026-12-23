@@ -1,0 +1,270 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Protocol port adapted from Philips HomeID for Home Assistant (BSD-2-Clause).
+// See THIRD_PARTY_NOTICES.md for attribution and original license.
+package airfryer
+
+import (
+	"bytes"
+	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/sha256"
+	"crypto/subtle"
+	"crypto/tls"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/Steve-N-com/MQTTFryer/internal/config"
+)
+
+type Spectre struct {
+	cfg  config.Device
+	http *http.Client
+	auth string
+	key  []byte
+}
+
+func NewSpectre(d config.Device) (*Spectre, error) {
+	d = d.Defaults()
+	if d.Host == "" || d.ClientID == "" || d.ClientSecret == "" {
+		return nil, errors.New("device host and local credentials required")
+	}
+	if d.Scheme != "https" && d.Scheme != "http" {
+		return nil, errors.New("invalid device scheme")
+	}
+	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12}
+	if d.CertificateSHA256 != "" {
+		pin, e := hex.DecodeString(d.CertificateSHA256)
+		if e != nil || len(pin) != 32 {
+			return nil, errors.New("invalid certificate pin")
+		}
+		tlsConfig.InsecureSkipVerify = true // Replace PKI validation with explicitly configured certificate pin.
+		tlsConfig.VerifyConnection = func(c tls.ConnectionState) error {
+			if len(c.PeerCertificates) == 0 {
+				return errors.New("missing appliance certificate")
+			}
+			leaf := c.PeerCertificates[0]
+			sum := sha256.Sum256(leaf.Raw)
+			if subtle.ConstantTimeCompare(pin, sum[:]) != 1 || time.Now().Before(leaf.NotBefore) || time.Now().After(leaf.NotAfter) {
+				return errors.New("appliance certificate verification failed")
+			}
+			return nil
+		}
+	}
+	t := &http.Transport{TLSClientConfig: tlsConfig, DialContext: (&net.Dialer{Timeout: 7 * time.Second}).DialContext, TLSHandshakeTimeout: 7 * time.Second, MaxIdleConnsPerHost: 1}
+	s := &Spectre{cfg: d, http: &http.Client{Transport: t, Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	if d.EncryptionKey != "" {
+		var e error
+		s.key, e = parseKey(d.EncryptionKey)
+		if e != nil {
+			return nil, e
+		}
+	}
+	if d.Scheme == "http" && len(s.key) == 0 && !d.AllowHTTPKeyExchange {
+		return nil, errors.New("HTTP firmware requires a configured AES key")
+	}
+	return s, nil
+}
+func (s *Spectre) Close() { s.http.CloseIdleConnections() }
+func parseKey(v string) ([]byte, error) {
+	k, e := hex.DecodeString(strings.TrimSpace(v))
+	if e != nil {
+		return nil, errors.New("invalid AES key")
+	}
+	if len(k) == 17 && k[0] == 0 {
+		k = k[1:]
+	}
+	if len(k) != 16 {
+		return nil, errors.New("invalid AES key length")
+	}
+	return k, nil
+}
+func credentials(challenge, id, secret string) (string, error) {
+	parts := strings.Fields(challenge)
+	if len(parts) != 2 {
+		return "", errors.New("unsupported authentication challenge")
+	}
+	switch strings.ToLower(parts[0]) {
+	case "philipscondor", "philips-condor":
+	default:
+		return "", errors.New("unsupported authentication scheme")
+	}
+	nonce, e := base64.StdEncoding.DecodeString(parts[1])
+	if e != nil || len(nonce) < 8 || len(nonce) > 64 {
+		return "", errors.New("invalid authentication challenge")
+	}
+	i, e := base64.StdEncoding.DecodeString(id)
+	if e != nil || len(i) == 0 {
+		return "", errors.New("invalid client ID")
+	}
+	k, e := base64.StdEncoding.DecodeString(secret)
+	if e != nil || len(k) == 0 {
+		return "", errors.New("invalid client secret")
+	}
+	h := sha256.New()
+	h.Write(nonce)
+	h.Write(i)
+	h.Write(k)
+	return parts[0] + " " + base64.StdEncoding.EncodeToString(append(i, h.Sum(nil)...)), nil
+}
+func crypt(data, key []byte, encrypt bool) ([]byte, error) {
+	block, e := aes.NewCipher(key)
+	if e != nil {
+		return nil, e
+	}
+	iv := make([]byte, aes.BlockSize)
+	if encrypt {
+		n := aes.BlockSize - len(data)%aes.BlockSize
+		buf := append(append([]byte{}, data...), bytes.Repeat([]byte{byte(n)}, n)...)
+		cipher.NewCBCEncrypter(block, iv).CryptBlocks(buf, buf)
+		return []byte(base64.StdEncoding.EncodeToString(buf)), nil
+	}
+	buf, e := base64.StdEncoding.DecodeString(strings.TrimSpace(string(data)))
+	if e != nil || len(buf) == 0 || len(buf)%aes.BlockSize != 0 {
+		return nil, errors.New("invalid encrypted response")
+	}
+	cipher.NewCBCDecrypter(block, iv).CryptBlocks(buf, buf)
+	n := int(buf[len(buf)-1])
+	if n < 1 || n > aes.BlockSize || n > len(buf) {
+		return nil, errors.New("invalid encrypted padding")
+	}
+	for _, b := range buf[len(buf)-n:] {
+		if int(b) != n {
+			return nil, errors.New("invalid encrypted padding")
+		}
+	}
+	return buf[:len(buf)-n], nil
+}
+func (s *Spectre) requestPort(ctx context.Context, method string, product int, port string, body []byte) ([]byte, error) {
+	endpoint := fmt.Sprintf("%s://%s/di/v%d/products/%d/%s", s.cfg.Scheme, net.JoinHostPort(strings.Trim(s.cfg.Host, "[]"), fmt.Sprint(s.cfg.Port)), s.cfg.ProtocolVersion, product, port)
+	if len(body) > 0 && len(s.key) > 0 {
+		var e error
+		body, e = crypt(body, s.key, true)
+		if e != nil {
+			return nil, e
+		}
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		req, e := http.NewRequestWithContext(ctx, method, endpoint, bytes.NewReader(body))
+		if e != nil {
+			return nil, errors.New("invalid device URL")
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if s.auth != "" {
+			req.Header.Set("Authorization", s.auth)
+		}
+		resp, e := s.http.Do(req)
+		if e != nil {
+			return nil, errors.New("device request failed")
+		}
+		data, e := io.ReadAll(io.LimitReader(resp.Body, 65537))
+		resp.Body.Close()
+		if e != nil || len(data) > 65536 {
+			return nil, errors.New("invalid device response size")
+		}
+		if resp.StatusCode == 401 && attempt == 0 {
+			s.auth, e = credentials(resp.Header.Get("WWW-Authenticate"), s.cfg.ClientID, s.cfg.ClientSecret)
+			if e != nil {
+				return nil, e
+			}
+			continue
+		}
+		if resp.StatusCode != 200 {
+			return nil, fmt.Errorf("device returned HTTP %d", resp.StatusCode)
+		}
+		if len(s.key) > 0 {
+			return crypt(data, s.key, false)
+		}
+		return data, nil
+	}
+	return nil, errors.New("device authentication failed")
+}
+func (s *Spectre) request(ctx context.Context, method string, body []byte) ([]byte, error) {
+	return s.requestPort(ctx, method, s.cfg.ProductID, "airfryer", body)
+}
+func (s *Spectre) Read(ctx context.Context) (State, error) {
+	if s.cfg.Scheme == "http" && len(s.key) == 0 {
+		if !s.cfg.AllowHTTPKeyExchange {
+			return State{}, errors.New("HTTP firmware requires an AES key")
+		}
+		raw, e := s.requestPort(ctx, http.MethodGet, 0, "security", nil)
+		if e != nil {
+			return State{}, e
+		}
+		var wrapped struct {
+			Key string `json:"key"`
+		}
+		if json.Unmarshal(raw, &wrapped) == nil && wrapped.Key != "" {
+			raw = []byte(wrapped.Key)
+		}
+		s.key, e = parseKey(string(raw))
+		if e != nil {
+			return State{}, e
+		}
+	}
+
+	b, e := s.request(ctx, http.MethodGet, nil)
+	if e != nil {
+		return State{}, e
+	}
+	var raw struct {
+		Status     string `json:"status"`
+		Temp       *int   `json:"temp"`
+		CurTemp    *int   `json:"cur_temp"`
+		Time       *int   `json:"time"`
+		CurTime    *int   `json:"cur_time"`
+		TempUnit   *bool  `json:"temp_unit"`
+		Preset     *int   `json:"preset"`
+		DrawerOpen *bool  `json:"drawer_open"`
+	}
+	if json.Unmarshal(b, &raw) != nil || raw.Status == "" {
+		return State{}, errors.New("invalid SPECTRE status")
+	}
+	switch raw.Status {
+	case "standby", "idle", "setting", "cooking", "pause", "finish", "pairing", "precook", "parasetting", "maintain", "user_action", "powersave", "mainmenu":
+	default:
+		return State{}, errors.New("unrecognized SPECTRE status")
+	}
+	return State{Available: true, Status: raw.Status, Temperature: raw.Temp, CurrentTemperature: raw.CurTemp, DurationSeconds: raw.Time, RemainingSeconds: raw.CurTime, Fahrenheit: raw.TempUnit, Preset: raw.Preset, DrawerOpen: raw.DrawerOpen}, nil
+}
+func (s *Spectre) Command(ctx context.Context, name, value string) error {
+	if !s.cfg.AllowCommands || strings.TrimSpace(value) != "" {
+		return ErrUnsupported
+	}
+	var status string
+	switch name {
+	case "pause":
+		status = "pause"
+	case "stop":
+		status = "standby"
+	default:
+		return ErrUnsupported
+	}
+	state, e := s.Read(ctx)
+	if e != nil {
+		return e
+	}
+	if !state.Active() {
+		return errors.New("appliance is not in an active state")
+	}
+	if name == "pause" && state.Status != "cooking" {
+		return errors.New("appliance is not cooking")
+	}
+	body, _ := json.Marshal(map[string]string{"status": status})
+	reply, e := s.request(ctx, http.MethodPut, body)
+	if e != nil {
+		return e
+	}
+	if !json.Valid(reply) {
+		return errors.New("invalid command acknowledgement")
+	}
+	return nil
+}

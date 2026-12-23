@@ -1,9 +1,12 @@
 module github.com/Steve-N-com/MQTTFryer
 
-go 1.23
+go 1.23.0
+
+toolchain go1.23.12
 
 require (
 	github.com/eclipse/paho.mqtt.golang v1.5.0
+	golang.org/x/crypto v0.38.0
 	gopkg.in/yaml.v3 v3.0.1
 )
 

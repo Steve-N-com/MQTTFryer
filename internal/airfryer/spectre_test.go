@@ -1,0 +1,117 @@
+package airfryer
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strconv"
+	"testing"
+
+	"github.com/Steve-N-com/MQTTFryer/internal/config"
+)
+
+func fixtureConfig(t *testing.T, server *httptest.Server) config.Device {
+	t.Helper()
+	u, _ := url.Parse(server.URL)
+	port, _ := strconv.Atoi(u.Port())
+	d := config.Device{Host: u.Hostname(), Scheme: u.Scheme, Port: port, ClientID: base64.StdEncoding.EncodeToString([]byte("fixture-id")), ClientSecret: base64.StdEncoding.EncodeToString([]byte("fixture-secret")), EncryptionKey: "00112233445566778899aabbccddeeff"}
+	if server.TLS != nil {
+		digest := sha256.Sum256(server.Certificate().Raw)
+		d.CertificateSHA256 = hex.EncodeToString(digest[:])
+	}
+	return d
+}
+func TestCondorChallenge(t *testing.T) {
+	c, e := credentials("PhilipsCondor MTIzNDU2Nzg=", "aWQ=", "c2VjcmV0")
+	wantHash := sha256.Sum256([]byte("12345678idsecret"))
+	want := "PhilipsCondor " + base64.StdEncoding.EncodeToString(append([]byte("id"), wantHash[:]...))
+	if e != nil || c != want {
+		t.Fatal("incorrect challenge response")
+	}
+	if _, e = credentials("Basic MTIzNDU2Nzg=", "aWQ=", "c2VjcmV0"); e == nil {
+		t.Fatal("accepted wrong scheme")
+	}
+}
+func TestEncryptedReadAndStop(t *testing.T) {
+	key, _ := parseKey("00112233445566778899aabbccddeeff")
+	var writes int
+	expected, _ := credentials("PhilipsCondor MTIzNDU2Nzg=", "Zml4dHVyZS1pZA==", "Zml4dHVyZS1zZWNyZXQ=")
+	svr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/di/v1/products/1/airfryer" {
+			t.Error("wrong endpoint")
+			w.WriteHeader(404)
+			return
+		}
+		if r.Header.Get("Authorization") != expected {
+			w.Header().Set("WWW-Authenticate", "PhilipsCondor MTIzNDU2Nzg=")
+			w.WriteHeader(401)
+			return
+		}
+		if r.Method == "PUT" {
+			writes++
+			b, _ := io.ReadAll(r.Body)
+			raw, e := crypt(b, key, false)
+			if e != nil || string(raw) != `{"status":"standby"}` {
+				t.Error("incorrect stop command")
+			}
+		}
+		data, _ := crypt([]byte(`{"status":"cooking","temp":180,"time":1200,"cur_time":0,"temp_unit":false,"drawer_open":false}`), key, true)
+		w.Write(data)
+	}))
+	defer svr.Close()
+	d := fixtureConfig(t, svr)
+	a, e := NewSpectre(d)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer a.Close()
+	state, e := a.Read(context.Background())
+	if e != nil || state.RemainingSeconds == nil || *state.RemainingSeconds != 0 || state.Fahrenheit == nil || *state.Fahrenheit {
+		t.Fatalf("invalid state %+v %v", state, e)
+	}
+	if e = a.Command(context.Background(), "stop", ""); e == nil {
+		t.Fatal("commands must be disabled by default")
+	}
+	a.cfg.AllowCommands = true
+	if e = a.Command(context.Background(), "start", ""); e == nil {
+		t.Fatal("start must be disabled")
+	}
+	if e = a.Command(context.Background(), "stop", ""); e != nil {
+		t.Fatal(e)
+	}
+	if writes != 1 {
+		t.Fatalf("expected one write, got %d", writes)
+	}
+}
+func TestTLSCertificatePin(t *testing.T) {
+	s := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, `{"status":"idle"}`) }))
+	defer s.Close()
+	d := fixtureConfig(t, s)
+	d.EncryptionKey = ""
+	a, e := NewSpectre(d)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, e = a.Read(context.Background()); e != nil {
+		t.Fatal(e)
+	}
+	a.Close()
+	d.CertificateSHA256 = fmt.Sprintf("%064x", 0)
+	a, _ = NewSpectre(d)
+	defer a.Close()
+	if _, e = a.Read(context.Background()); e == nil {
+		t.Fatal("wrong pin accepted")
+	}
+}
+func TestMalformedCiphertext(t *testing.T) {
+	key, _ := parseKey("00112233445566778899aabbccddeeff")
+	if _, e := crypt([]byte("not base64"), key, false); e == nil {
+		t.Fatal("bad data accepted")
+	}
+}

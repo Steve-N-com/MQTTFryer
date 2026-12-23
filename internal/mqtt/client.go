@@ -1,42 +1,218 @@
 package mqtt
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
+	"net"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/Steve-N-com/MQTTFryer/internal/airfryer"
 	"github.com/Steve-N-com/MQTTFryer/internal/config"
 	paho "github.com/eclipse/paho.mqtt.golang"
 )
 
-type Client struct {
-	inner  paho.Client
-	prefix string
-	qos    byte
+type Snapshot struct {
+	MQTTConnected bool                    `json:"mqtt_connected"`
+	Devices       map[string]DeviceStatus `json:"devices"`
+}
+type DeviceStatus struct {
+	State   airfryer.State `json:"state"`
+	Error   string         `json:"error,omitempty"`
+	Updated time.Time      `json:"updated"`
+}
+type Monitor struct {
+	mu       sync.RWMutex
+	snapshot Snapshot
 }
 
-func New(c config.MQTT) (*Client, error) {
+func (m *Monitor) Get() Snapshot {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	s := Snapshot{MQTTConnected: m.snapshot.MQTTConnected, Devices: map[string]DeviceStatus{}}
+	for k, v := range m.snapshot.Devices {
+		s.Devices[k] = v
+	}
+	return s
+}
+func (m *Monitor) Reset() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.snapshot = Snapshot{Devices: map[string]DeviceStatus{}}
+}
+func (m *Monitor) connected(v bool) { m.mu.Lock(); defer m.mu.Unlock(); m.snapshot.MQTTConnected = v }
+func (m *Monitor) set(key string, v DeviceStatus) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.snapshot.Devices[key] = v
+}
+
+type command struct{ name, value string }
+type worker struct {
+	cfg      config.Device
+	refresh  chan struct{}
+	commands chan command
+}
+
+func signal(c chan struct{}) {
+	select {
+	case c <- struct{}{}:
+	default:
+	}
+}
+func Run(ctx context.Context, c config.Config, monitor *Monitor) {
+	monitor.Reset()
+	workers := make([]*worker, 0, len(c.Devices))
+	for _, d := range c.Devices {
+		workers = append(workers, &worker{d.Defaults(), make(chan struct{}, 1), make(chan command, 1)})
+	}
+	prefix := strings.Trim(c.MQTT.TopicPrefix, "/")
 	scheme := "tcp"
-	if c.TLS {
+	if c.MQTT.TLS {
 		scheme = "ssl"
 	}
-	opts := paho.NewClientOptions().AddBroker(fmt.Sprintf("%s://%s:%d", scheme, c.Host, c.Port)).SetClientID(c.ClientID).SetUsername(c.Username).SetPassword(c.Password).SetAutoReconnect(true).SetConnectRetry(true).SetConnectRetryInterval(5 * time.Second).SetOrderMatters(false)
-	m := &Client{prefix: strings.Trim(c.TopicPrefix, "/"), qos: c.QoS}
-	m.inner = paho.NewClient(opts)
-	token := m.inner.Connect()
-	if !token.WaitTimeout(10 * time.Second) {
-		return nil, fmt.Errorf("MQTT connection timeout")
+	opts := paho.NewClientOptions().AddBroker(scheme+"://"+net.JoinHostPort(strings.Trim(c.MQTT.Host, "[]"), fmt.Sprint(c.MQTT.Port))).SetClientID(c.MQTT.ClientID).SetUsername(c.MQTT.Username).SetPassword(c.MQTT.Password).SetAutoReconnect(true).SetConnectRetry(true).SetConnectRetryInterval(5*time.Second).SetConnectTimeout(5*time.Second).SetCleanSession(true).SetOrderMatters(false).SetWill(prefix+"/bridge/available", "offline", c.MQTT.QoS, true)
+	opts.SetConnectionLostHandler(func(_ paho.Client, _ error) {
+		if ctx.Err() == nil {
+			monitor.connected(false)
+		}
+	})
+	opts.SetOnConnectHandler(func(client paho.Client) {
+		if ctx.Err() != nil {
+			return
+		}
+		monitor.connected(true)
+		client.Publish(prefix+"/bridge/available", c.MQTT.QoS, true, "online")
+		for _, w := range workers {
+			w := w
+			base := prefix + "/" + w.cfg.Key()
+			client.Subscribe(base+"/refresh", c.MQTT.QoS, func(_ paho.Client, m paho.Message) {
+				if ctx.Err() == nil && !m.Retained() {
+					signal(w.refresh)
+				}
+			})
+			if w.cfg.AllowCommands {
+				for _, name := range []string{"pause", "stop"} {
+					name := name
+					client.Subscribe(base+"/"+name, c.MQTT.QoS, func(_ paho.Client, m paho.Message) {
+						if ctx.Err() != nil || m.Retained() || m.Duplicate() || len(m.Payload()) != 0 {
+							return
+						}
+						select {
+						case w.commands <- command{name, ""}:
+						default:
+						}
+					})
+				}
+			}
+			signal(w.refresh)
+		}
+	})
+	client := paho.NewClient(opts)
+	client.Connect()
+	var wg sync.WaitGroup
+	publish := func(topic, payload string, retain bool) {
+		if !client.IsConnectionOpen() {
+			return
+		}
+		t := client.Publish(prefix+"/"+topic, c.MQTT.QoS, retain, payload)
+		t.WaitTimeout(2 * time.Second)
 	}
-	if token.Error() != nil {
-		return nil, token.Error()
+	for _, w := range workers {
+		wg.Add(1)
+		go func(w *worker) { defer wg.Done(); w.run(ctx, monitor, publish) }(w)
 	}
-	return m, nil
+	<-ctx.Done()
+	wg.Wait()
+	for _, w := range workers {
+		publish(w.cfg.Key()+"/available", "offline", true)
+	}
+	publish("bridge/available", "offline", true)
+	client.Disconnect(300)
+	monitor.connected(false)
 }
-func (c *Client) Publish(topic, value string) error {
-	t := c.inner.Publish(c.prefix+"/"+strings.TrimLeft(topic, "/"), c.qos, true, value)
-	if !t.WaitTimeout(10 * time.Second) {
-		return fmt.Errorf("MQTT publish timeout")
+
+func (w *worker) run(ctx context.Context, m *Monitor, publish func(string, string, bool)) {
+	base := w.cfg.Key() + "/"
+	adapter, e := airfryer.NewSpectre(w.cfg)
+	if e != nil {
+		failure := DeviceStatus{Error: e.Error(), Updated: time.Now()}
+		m.set(w.cfg.Key(), failure)
+		for {
+			publish(base+"available", "offline", true)
+			select {
+			case <-ctx.Done():
+				return
+			case <-w.refresh:
+			case <-time.After(time.Duration(w.cfg.RetrySeconds) * time.Second):
+			}
+		}
 	}
-	return t.Error()
+	defer adapter.Close()
+	interval := time.Duration(w.cfg.IdleSeconds) * time.Second
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		s, e := adapter.Read(ctx)
+		if ctx.Err() != nil {
+			return
+		}
+		state := DeviceStatus{State: s, Updated: time.Now()}
+		if e != nil {
+			state.Error = e.Error()
+			publish(base+"available", "offline", true)
+			interval = time.Duration(w.cfg.RetrySeconds) * time.Second
+		} else {
+			publishState(base, s, publish)
+			interval = time.Duration(w.cfg.IdleSeconds) * time.Second
+			if s.Active() {
+				interval = time.Duration(w.cfg.CookingSeconds) * time.Second
+			}
+		}
+		m.set(w.cfg.Key(), state)
+		timer := time.NewTimer(interval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		case <-w.refresh:
+			timer.Stop()
+		case cmd := <-w.commands:
+			timer.Stop()
+			if ctx.Err() != nil {
+				return
+			}
+			if e := adapter.Command(ctx, cmd.name, cmd.value); e != nil {
+				publish(base+"command_result", cmd.name+": rejected", false)
+			} else {
+				publish(base+"command_result", cmd.name+": accepted", false)
+			}
+		}
+	}
 }
-func (c *Client) Close() { c.inner.Disconnect(300) }
+
+func publishState(base string, s airfryer.State, publish func(string, string, bool)) {
+	b, _ := json.Marshal(s)
+	publish(base+"state", string(b), true)
+	publish(base+"status", s.Status, true)
+	for k, v := range map[string]*int{"temperature": s.Temperature, "current_temperature": s.CurrentTemperature, "duration_seconds": s.DurationSeconds, "remaining_seconds": s.RemainingSeconds, "program": s.Preset} {
+		value := ""
+		if v != nil {
+			value = strconv.Itoa(*v)
+		}
+		publish(base+k, value, true)
+	}
+	for k, v := range map[string]*bool{"fahrenheit": s.Fahrenheit, "drawer_open": s.DrawerOpen} {
+		value := ""
+		if v != nil {
+			value = strconv.FormatBool(*v)
+		}
+		publish(base+k, value, true)
+	}
+	publish(base+"available", "online", true)
+}

@@ -5,21 +5,29 @@ import (
 	"errors"
 )
 
-var ErrUnsupported = errors.New("Philips HD9285 protocol not yet implemented; no device commands sent")
+var ErrUnsupported = errors.New("unsupported or disabled appliance command")
 
 type State struct {
-	Available        bool   `json:"available"`
-	Status           string `json:"status"`
-	Temperature      int    `json:"temperature,omitempty"`
-	RemainingSeconds int    `json:"remaining_seconds,omitempty"`
+	Available          bool   `json:"available"`
+	Status             string `json:"status"`
+	Temperature        *int   `json:"temperature,omitempty"`
+	CurrentTemperature *int   `json:"current_temperature,omitempty"`
+	DurationSeconds    *int   `json:"duration_seconds,omitempty"`
+	RemainingSeconds   *int   `json:"remaining_seconds,omitempty"`
+	Fahrenheit         *bool  `json:"fahrenheit,omitempty"`
+	Preset             *int   `json:"preset,omitempty"`
+	DrawerOpen         *bool  `json:"drawer_open,omitempty"`
 }
-type Adapter interface {
-	Read(ctx context.Context) (State, error)
-	Command(ctx context.Context, name string, value string) error
-}
-type Unsupported struct{}
 
-func (Unsupported) Read(context.Context) (State, error) {
-	return State{Status: "unsupported"}, ErrUnsupported
+func (s State) Active() bool {
+	switch s.Status {
+	case "cooking", "pause", "precook", "maintain", "user_action", "setting":
+		return true
+	}
+	return false
 }
-func (Unsupported) Command(context.Context, string, string) error { return ErrUnsupported }
+
+type Adapter interface {
+	Read(context.Context) (State, error)
+	Command(context.Context, string, string) error
+}
