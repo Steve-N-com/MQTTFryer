@@ -120,19 +120,24 @@ func Run(ctx context.Context, c config.Config, monitor *Monitor, store *config.S
 		scheme = "ssl"
 	}
 	opts := paho.NewClientOptions().AddBroker(scheme+"://"+net.JoinHostPort(strings.Trim(c.MQTT.Host, "[]"), fmt.Sprint(c.MQTT.Port))).SetClientID(c.MQTT.ClientID).SetUsername(c.MQTT.Username).SetPassword(c.MQTT.Password).SetAutoReconnect(false).SetConnectRetry(false).SetConnectTimeout(5*time.Second).SetDialer(&net.Dialer{Timeout: 5 * time.Second}).SetCleanSession(true).SetOrderMatters(false).SetWill(prefix+"/bridge/available", "offline", c.MQTT.QoS, true)
+	var subscriptions sync.WaitGroup
 	onConnected := func(client paho.Client, connCtx context.Context) {
 		client.Publish(prefix+"/bridge/available", c.MQTT.QoS, true, "online")
 		watchSubscription := func(t paho.Token, device, command string) {
-			if !t.WaitTimeout(2*time.Second) || t.Error() != nil {
-				slog.Warn("MQTT subscription failed or timed out", "device", device, "command", command)
-			} else {
-				slog.Info("MQTT subscribed", "device", device, "command", command)
-			}
+			subscriptions.Add(1)
+			go func() {
+				defer subscriptions.Done()
+				if !t.WaitTimeout(2*time.Second) || t.Error() != nil {
+					slog.Warn("MQTT subscription failed or timed out", "device", device, "command", command)
+				} else {
+					slog.Info("MQTT subscribed", "device", device, "command", command)
+				}
+			}()
 		}
 		t := client.Subscribe(prefix+"/command", c.MQTT.QoS, func(_ paho.Client, m paho.Message) {
 			queueCommandBatch(connCtx, m.Payload(), m.Retained(), m.Duplicate(), byDevice)
 		})
-		go watchSubscription(t, "bridge", "command")
+		watchSubscription(t, "bridge", "command")
 		for _, w := range workers {
 			w := w
 			base := prefix + "/" + w.cfg.Key()
@@ -144,7 +149,7 @@ func Run(ctx context.Context, c config.Config, monitor *Monitor, store *config.S
 					slog.Info("MQTT refresh ignored", "device", w.cfg.Key(), "retained", m.Retained())
 				}
 			})
-			go watchSubscription(t, w.cfg.Key(), "refresh")
+			watchSubscription(t, w.cfg.Key(), "refresh")
 			for _, name := range commandNames(w.cfg) {
 				name := name
 				t := client.Subscribe(base+"/"+name, c.MQTT.QoS, func(_ paho.Client, m paho.Message) {
@@ -159,7 +164,7 @@ func Run(ctx context.Context, c config.Config, monitor *Monitor, store *config.S
 						slog.Warn("MQTT command dropped; queue full", "device", w.cfg.Key(), "command", name)
 					}
 				})
-				go watchSubscription(t, w.cfg.Key(), name)
+				watchSubscription(t, w.cfg.Key(), name)
 			}
 			signal(w.refresh)
 		}
@@ -216,6 +221,9 @@ func Run(ctx context.Context, c config.Config, monitor *Monitor, store *config.S
 	wg.Wait()
 	close(workersDone)
 	<-brokerDone
+	// The broker loop is the only subscription producer. Join all of its
+	// logging tasks before returning so a restart cannot leak old tasks.
+	subscriptions.Wait()
 }
 
 func (w *worker) run(ctx context.Context, m *Monitor, publish func(string, string, bool), store *config.Store) {

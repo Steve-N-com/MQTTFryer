@@ -85,6 +85,13 @@ func startTestBrokerListener(t *testing.T, listener net.Listener, code byte) (fu
 						if strings.HasSuffix(v.TopicName, "/bridge/available") {
 							messages <- string(v.Payload)
 						}
+					case *packets.SubscribePacket:
+						ack := packets.NewControlPacket(packets.Suback).(*packets.SubackPacket)
+						ack.MessageID = v.MessageID
+						ack.ReturnCodes = append([]byte(nil), v.Qoss...)
+						if ack.Write(conn) != nil {
+							return
+						}
 					case *packets.DisconnectPacket:
 						return
 					}
