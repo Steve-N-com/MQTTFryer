@@ -28,10 +28,12 @@ import (
 )
 
 type Spectre struct {
-	cfg  config.Device
-	http *http.Client
-	auth string
-	key  []byte
+	cfg     config.Device
+	http    *http.Client
+	auth    string
+	key     []byte
+	port    string
+	profile family
 }
 
 func NewSpectre(d config.Device) (*Spectre, error) {
@@ -203,7 +205,7 @@ func (s *Spectre) requestPort(ctx context.Context, method string, product int, p
 			continue
 		}
 		if resp.StatusCode != 200 {
-			return nil, fmt.Errorf("device returned HTTP %d", resp.StatusCode)
+			return nil, deviceHTTPError(resp.StatusCode)
 		}
 		if len(s.key) > 0 {
 			return crypt(data, s.key, false)
@@ -212,9 +214,75 @@ func (s *Spectre) requestPort(ctx context.Context, method string, product int, p
 	}
 	return nil, errors.New("device authentication failed")
 }
-func (s *Spectre) request(ctx context.Context, method string, body []byte) ([]byte, error) {
-	return s.requestPort(ctx, method, s.cfg.ProductID, "airfryer", body)
+
+type deviceHTTPError int
+
+func (e deviceHTTPError) Error() string { return fmt.Sprintf("device returned HTTP %d", int(e)) }
+func unsupportedLocalPort(err error) bool {
+	var code deviceHTTPError
+	return errors.As(err, &code) && (int(code) == http.StatusNotFound || int(code) == http.StatusMethodNotAllowed)
 }
+
+func (s *Spectre) request(ctx context.Context, method string, body []byte) ([]byte, error) {
+	if s.port == "" {
+		return nil, errors.New("local airfryer port not detected")
+	}
+	return s.requestPort(ctx, method, s.cfg.ProductID, s.port, body)
+}
+
+func (s *Spectre) detectLocal(ctx context.Context) (State, error) {
+	ports := []string{"airfryer", "venusaf", "venus1af"}
+	switch modelFamily(s.cfg.Model) {
+	case venus1:
+		ports = []string{"venus1af", "venusaf", "airfryer"}
+	case venus2:
+		ports = []string{"venusaf", "venus1af", "airfryer"}
+	}
+	if s.port != "" {
+		ports = append([]string{s.port}, ports...)
+	}
+	seen := map[string]bool{}
+	for _, port := range ports {
+		if seen[port] {
+			continue
+		}
+		seen[port] = true
+		raw, err := s.requestPort(ctx, http.MethodGet, s.cfg.ProductID, port, nil)
+		if unsupportedLocalPort(err) {
+			if s.port == port {
+				s.port = ""
+				s.profile = unknown
+			}
+			continue
+		}
+		if err != nil {
+			return State{}, err
+		}
+		// Reuse the strict typed state parser, never guess from an HTTP 200.
+		wrapped, err := json.Marshal(map[string]any{"portName": port, "properties": json.RawMessage(raw)})
+		if err != nil {
+			return State{}, errors.New("invalid local status")
+		}
+		state, err := parseFusionState(wrapped, port)
+		if err != nil {
+			return State{}, err
+		}
+		profile := spectre
+		switch port {
+		case "venusaf":
+			profile = venus2
+		case "venus1af":
+			profile = venus1
+		}
+		if s.port != port {
+			slog.Info("local airfryer protocol detected", "device", s.cfg.Key(), "protocol", string(profile), "port", port)
+		}
+		s.port, s.profile = port, profile
+		return annotateState(state, s.cfg, profile, true, false), nil
+	}
+	return State{}, errors.New("no supported local airfryer port found")
+}
+
 func (s *Spectre) Read(ctx context.Context) (state State, err error) {
 	defer func() {
 		if err != nil {
@@ -248,29 +316,7 @@ func (s *Spectre) Read(ctx context.Context) (state State, err error) {
 		slog.Info("device key exchange succeeded", "device", s.cfg.Key())
 	}
 
-	b, e := s.request(ctx, http.MethodGet, nil)
-	if e != nil {
-		return State{}, e
-	}
-	var raw struct {
-		Status     string `json:"status"`
-		Temp       *int   `json:"temp"`
-		CurTemp    *int   `json:"cur_temp"`
-		Time       *int   `json:"time"`
-		CurTime    *int   `json:"cur_time"`
-		TempUnit   *bool  `json:"temp_unit"`
-		Preset     *int   `json:"preset"`
-		DrawerOpen *bool  `json:"drawer_open"`
-	}
-	if json.Unmarshal(b, &raw) != nil || raw.Status == "" {
-		return State{}, errors.New("invalid SPECTRE status")
-	}
-	switch raw.Status {
-	case "standby", "idle", "setting", "cooking", "pause", "finish", "pairing", "precook", "parasetting", "maintain", "user_action", "powersave", "mainmenu":
-	default:
-		return State{}, errors.New("unrecognized SPECTRE status")
-	}
-	return State{Available: true, Status: raw.Status, Temperature: raw.Temp, CurrentTemperature: raw.CurTemp, DurationSeconds: raw.Time, RemainingSeconds: raw.CurTime, Fahrenheit: raw.TempUnit, Preset: raw.Preset, DrawerOpen: raw.DrawerOpen}, nil
+	return s.detectLocal(ctx)
 }
 func (s *Spectre) Command(ctx context.Context, name, value string) (err error) {
 	// Unknown command names and unvalidated payloads may contain arbitrary text.
@@ -301,6 +347,9 @@ func (s *Spectre) Command(ctx context.Context, name, value string) (err error) {
 	state, e := s.Read(ctx)
 	if e != nil {
 		return e
+	}
+	if s.profile.venus() {
+		return s.commandLocalVenus(ctx, name, value, state)
 	}
 	payload := map[string]any{}
 	switch name {
@@ -359,4 +408,52 @@ func (s *Spectre) Command(ctx context.Context, name, value string) (err error) {
 		return fmt.Errorf("%w: invalid command acknowledgement", ErrCommandUnconfirmed)
 	}
 	return nil
+}
+
+// Local Venus uses the detected dedicated airfryer endpoint. Local heating
+// remains disabled; require fresh state confirmation for Venus writes.
+func (s *Spectre) commandLocalVenus(ctx context.Context, name, value string, state State) error {
+	profile := s.profile
+	props, err := fusionCommandProperties(name, value, state, profile)
+	if err != nil {
+		return err
+	}
+	write := func(p, expected map[string]any) error {
+		if s.profile != profile || ctx.Err() != nil {
+			return ErrUnsupported
+		}
+		body, _ := json.Marshal(p)
+		reply, err := s.request(ctx, http.MethodPut, body)
+		if err != nil || !json.Valid(reply) {
+			return ErrCommandUnconfirmed
+		}
+		readCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		for readCtx.Err() == nil {
+			fresh, err := s.Read(readCtx)
+			if err == nil && s.profile == profile && fusionStateConfirms(fresh, expected) {
+				return nil
+			}
+			select {
+			case <-readCtx.Done():
+			case <-time.After(time.Second):
+			}
+		}
+		return ErrCommandUnconfirmed
+	}
+	if name == "stop" && (state.Status == "cooking" || state.Status == "maintain" || state.Status == "user_action") {
+		pause := map[string]any{"status": "pause"}
+		if err := write(pause, pause); err != nil {
+			return err
+		}
+	}
+	expected := props
+	if name == "set_temperature" || name == "set_duration_seconds" {
+		expected = make(map[string]any, len(props)+1)
+		for k, v := range props {
+			expected[k] = v
+		}
+		expected["temp_unit"] = *state.Fahrenheit
+	}
+	return write(props, expected)
 }

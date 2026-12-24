@@ -172,7 +172,7 @@ func (s *Server) setup(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, e.Error(), 400)
 				return
 			}
-			if e = s.Store.ProvisionCloud(req.Device, thing, refresh); e != nil {
+			if e = s.Store.ProvisionCloud(req.Device, thing, refresh, a.DetectedModel()); e != nil {
 				http.Error(w, "cloud configuration could not be saved", 400)
 				return
 			}
@@ -209,7 +209,7 @@ func (s *Server) setup(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "no local credentials; manual setup required", 400)
 			return
 		}
-		if e := s.Store.Provision(req.Device, c.ID, c.Secret, c.Key); e != nil {
+		if e := s.Store.Provision(req.Device, c.ID, c.Secret, c.Key, a.DetectedModel()); e != nil {
 			slog.Warn("HomeID credentials could not be saved")
 			http.Error(w, e.Error(), 400)
 			return

@@ -331,6 +331,13 @@ func publishState(base string, s airfryer.State, publish func(string, string, bo
 	b, _ := json.Marshal(s)
 	publish(base+"state", string(b), true)
 	publish(base+"status", s.Status, true)
+	publish(base+"protocol", s.Protocol, true)
+	caps := s.Capabilities
+	if caps == nil {
+		caps = []string{}
+	}
+	capJSON, _ := json.Marshal(caps)
+	publish(base+"capabilities", string(capJSON), true)
 	for k, v := range map[string]*int{"temperature": s.Temperature, "current_temperature": s.CurrentTemperature, "duration_seconds": s.DurationSeconds, "remaining_seconds": s.RemainingSeconds, "program": s.Preset} {
 		value := ""
 		if v != nil {
@@ -338,7 +345,7 @@ func publishState(base string, s airfryer.State, publish func(string, string, bo
 		}
 		publish(base+k, value, true)
 	}
-	for k, v := range map[string]*bool{"fahrenheit": s.Fahrenheit, "drawer_open": s.DrawerOpen} {
+	for k, v := range map[string]*bool{"fahrenheit": s.Fahrenheit, "drawer_open": s.DrawerOpen, "probe_required": s.ProbeRequired} {
 		value := ""
 		if v != nil {
 			value = strconv.FormatBool(*v)

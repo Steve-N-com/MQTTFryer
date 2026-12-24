@@ -36,7 +36,7 @@ devices: []
 #     cooking_seconds: 5
 #     retry_seconds: 30
 #     allow_commands: false
-#     allow_start_commands: false # FUSION HD928x only, requires allow_commands
+#     allow_start_commands: false # supported FUSION profiles only, requires allow_commands
 
 # FUSION cloud-only device: set adapter: fusion and model to the actual model; commands disabled by default.
 # Provision cloud_thing and cloud_refresh_token through HomeID web setup.

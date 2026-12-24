@@ -30,18 +30,20 @@ type relayMessage struct {
 // Read, Command and Close are serialized by the device worker;
 // MQTT callbacks only enqueue bounded, private response messages.
 type Fusion struct {
-	cfg               config.Device
-	store             *config.Store
-	auth              *homeid.Client
-	client            paho.Client
-	expiry            time.Time
-	refresh, pending  string
-	port              string
-	controlPort       string
-	lastNCPRead       bool
-	incompatiblePorts bool
-	lastSend          time.Time
-	messages          chan relayMessage
+	cfg              config.Device
+	store            *config.Store
+	auth             *homeid.Client
+	client           paho.Client
+	expiry           time.Time
+	refresh, pending string
+	port             string
+	controlPort      string
+	lastNCPRead      bool
+	ports            fusionPorts
+	profile          family
+	lastProfile      family
+	lastSend         time.Time
+	messages         chan relayMessage
 }
 
 func NewFusion(d config.Device, store *config.Store) (*Fusion, error) {
@@ -67,7 +69,8 @@ func (f *Fusion) disconnect() {
 	}
 	f.port, f.controlPort = "", ""
 	f.lastNCPRead = false
-	f.incompatiblePorts = false
+	f.ports = fusionPorts{}
+	f.profile = unknown
 }
 
 func waitRelay(ctx context.Context, t paho.Token) error {
@@ -228,24 +231,6 @@ type ncpReply struct {
 	Data    json.RawMessage `json:"data"`
 }
 
-func findStatusPort(data json.RawMessage) string {
-	var ports []struct {
-		Name      string `json:"portName"`
-		Direction string `json:"direction"`
-	}
-	if json.Unmarshal(data, &ports) != nil {
-		return ""
-	}
-	for _, name := range []string{"Status", "venusaf_s"} {
-		for _, p := range ports {
-			if p.Name == name && p.Direction == "read" {
-				return name
-			}
-		}
-	}
-	return ""
-}
-
 func parseFusionState(data json.RawMessage, port string) (State, error) {
 	var reply struct {
 		Port       string                     `json:"portName"`
@@ -293,6 +278,7 @@ func parseFusionState(data json.RawMessage, port string) (State, error) {
 	s.RemainingSeconds = intField("cur_time", "disp_time")
 	s.Fahrenheit = boolField("temp_unit")
 	s.DrawerOpen = boolField("drawer_open", "drw_opn")
+	s.ProbeRequired = boolField("probe_required", "probe_rqrd")
 	s.Preset = intField("preset", "method")
 	return s, nil
 }
@@ -316,10 +302,14 @@ func (f *Fusion) Read(ctx context.Context) (State, error) {
 		return State{}, err
 	}
 	command := "getPort"
-	if f.port == "" {
+	if f.port == "" || f.controlPort == "" {
 		command = "getAllPorts"
 	}
-	cid, err := f.send(ctx, command, f.port, nil)
+	readPort := f.port
+	if command == "getAllPorts" {
+		readPort = ""
+	}
+	cid, err := f.send(ctx, command, readPort, nil)
 	if err != nil {
 		return State{}, err
 	}
@@ -383,9 +373,8 @@ func (f *Fusion) Read(ctx context.Context) (State, error) {
 				continue
 			}
 			if command == "getAllPorts" {
-				f.port = findStatusPort(reply.Data)
-				f.controlPort = findFusionControlPort(reply.Data)
-				f.incompatiblePorts = incompatibleFusionPorts(reply.Data)
+				f.ports = discoverFusionPorts(reply.Data)
+				f.port, f.controlPort = f.ports.status, f.ports.control
 				if f.port == "" {
 					if shadowOff {
 						return f.shadowStandby(), nil
@@ -413,6 +402,19 @@ func (f *Fusion) Read(ctx context.Context) (State, error) {
 			s, e := parseFusionState(reply.Data, f.port)
 			if e == nil {
 				f.lastNCPRead = true
+				f.profile = f.ports.family(f.cfg.Model, s, reply.Data)
+				if f.profile != unknown {
+					if f.profile != f.lastProfile {
+						slog.Info("FUSION protocol detected", "device", f.cfg.Key(), "protocol", string(f.profile), "control_advertised", f.ports.writable(f.profile))
+					}
+					f.lastProfile = f.profile
+				} else {
+					f.lastProfile = unknown
+				}
+				if f.profile.venus() && f.ports.auxiliary != "" {
+					f.readAuxiliary(ctx, &s)
+				}
+				s = annotateState(s, f.cfg, f.profile, f.ports.writable(f.profile), true)
 				b, _ := json.Marshal(s)
 				slog.Info("FUSION device state read", "device", f.cfg.Key(), "state", string(b))
 			}
@@ -425,5 +427,59 @@ func (f *Fusion) Read(ctx context.Context) (State, error) {
 // a control-port write or be substituted for a confirmed NCP cooking state.
 func (f *Fusion) shadowStandby() State {
 	slog.Info("FUSION standby from reported cloud shadow; NCP state unavailable", "device", f.cfg.Key())
-	return State{Available: true, Status: "standby"}
+	return annotateState(State{Available: true, Status: "standby"}, f.cfg, f.lastProfile, false, true)
+}
+
+// Read the advertised Venus auxiliary port for fresh drawer/probe information.
+// Never merge an unsolicited push, old reading or another port's reply.
+func (f *Fusion) readAuxiliary(ctx context.Context, s *State) {
+	if s.DrawerOpen != nil && s.ProbeRequired != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+	cid, err := f.send(ctx, "getPort", f.ports.auxiliary, nil)
+	if err != nil {
+		return
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case msg := <-f.messages:
+			var r ncpReply
+			if msg.kind != "ncp" || json.Unmarshal(msg.body, &r) != nil || r.CID != cid || r.Command != "getPort" || r.Type == "event" || r.Status == nil {
+				continue
+			}
+			if *r.Status != 0 {
+				return
+			}
+			var data struct {
+				Port       string                     `json:"portName"`
+				Properties map[string]json.RawMessage `json:"properties"`
+			}
+			if json.Unmarshal(r.Data, &data) != nil || data.Port != f.ports.auxiliary {
+				return
+			}
+			for _, x := range []struct {
+				keys []string
+				out  **bool
+			}{
+				{[]string{"drawer_open", "drw_opn"}, &s.DrawerOpen},
+				{[]string{"probe_required", "probe_rqrd"}, &s.ProbeRequired},
+			} {
+				for _, key := range x.keys {
+					var v *bool
+					if json.Unmarshal(data.Properties[key], &v) == nil && v != nil {
+						// When reports disagree, never infer a closed drawer or an unused probe.
+						if *x.out == nil || *v {
+							*x.out = v
+						}
+						break
+					}
+				}
+			}
+			return
+		}
+	}
 }

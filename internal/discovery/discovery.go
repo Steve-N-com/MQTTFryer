@@ -18,7 +18,7 @@ type Candidate struct {
 	Port   int    `json:"port"`
 }
 
-var patterns = regexp.MustCompile(`(?i)\bHD(9285|9280|928X|9255)\b`)
+var patterns = regexp.MustCompile(`(?i)\b(?:HD9[0-9]{2}[0-9X]|NA[0-9]{3})\b`)
 
 func candidate(e *zeroconf.ServiceEntry, scheme string) (Candidate, bool) {
 	name := strings.ReplaceAll(e.Instance+" "+strings.Join(e.Text, " "), "_", " ")

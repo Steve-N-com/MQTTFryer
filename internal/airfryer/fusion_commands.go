@@ -14,47 +14,6 @@ import (
 	"time"
 )
 
-// HD928x uses Status and Control. Do not guess a writable port or use this
-// mapping for Venus appliances, whose status transitions differ.
-func incompatibleFusionPorts(data json.RawMessage) bool {
-	var ports []struct {
-		Name string `json:"portName"`
-	}
-	if json.Unmarshal(data, &ports) != nil {
-		return true
-	}
-	for _, p := range ports {
-		switch p.Name {
-		case "venusaf_s", "venusaf_c", "devcurst_s":
-			return true
-		}
-	}
-	return false
-}
-
-func findFusionControlPort(data json.RawMessage) string {
-	var ports []struct {
-		Name      string `json:"portName"`
-		Direction string `json:"direction"`
-	}
-	if json.Unmarshal(data, &ports) != nil {
-		return ""
-	}
-	found := false
-	for _, p := range ports {
-		switch p.Name {
-		case "venusaf_s", "venusaf_c", "devcurst_s":
-			return ""
-		case "Control":
-			found = found || p.Direction == "write"
-		}
-	}
-	if found {
-		return "Control"
-	}
-	return ""
-}
-
 func validFusionTemperature(n int, unit *bool) bool {
 	if unit == nil {
 		return false
@@ -93,8 +52,8 @@ func validateFusionSetting(name, value string, unit *bool) (int, error) {
 }
 
 // Only recognized commands and validated values can reach an NCP write.
-func fusionCommandProperties(name, value string, s State) (map[string]any, error) {
-	if !s.Available {
+func fusionCommandProperties(name, value string, s State, profile family) (map[string]any, error) {
+	if !s.Available || profile == unknown {
 		return nil, errors.New("fresh appliance state unavailable")
 	}
 	p := map[string]any{}
@@ -114,9 +73,15 @@ func fusionCommandProperties(name, value string, s State) (map[string]any, error
 				return nil, errors.New("stop requires active appliance state")
 			}
 			p["status"] = "standby"
+			if profile.venus() {
+				p["status"] = "mainmenu"
+			}
 		case "start", "resume":
-			if (name == "start" && s.Status != "setting") || (name == "resume" && s.Status != "pause") {
+			if (name == "start" && s.Status != profile.setting()) || (name == "resume" && s.Status != "pause") {
 				return nil, errors.New("start requires setting state; resume requires pause state")
+			}
+			if profile.venus() && (s.ProbeRequired == nil || *s.ProbeRequired) {
+				return nil, errors.New("heating requires confirmed manual non-probe mode")
 			}
 			if s.DrawerOpen == nil || *s.DrawerOpen {
 				return nil, errors.New("heating requires confirmed closed drawer")
@@ -131,7 +96,7 @@ func fusionCommandProperties(name, value string, s State) (map[string]any, error
 			p["status"] = "cooking"
 		}
 	case "set_temperature", "set_duration_seconds":
-		if s.Status != "idle" && s.Status != "setting" {
+		if s.Status != profile.idle() && s.Status != profile.setting() {
 			return nil, errors.New("settings require idle or setting state")
 		}
 		if s.Fahrenheit == nil {
@@ -141,11 +106,22 @@ func fusionCommandProperties(name, value string, s State) (map[string]any, error
 		if err != nil {
 			return nil, err
 		}
-		p["status"], p["temp_unit"] = "setting", *s.Fahrenheit
+		p["status"], p["temp_unit"] = profile.setting(), *s.Fahrenheit
+		if profile.venus() {
+			if s.ProbeRequired != nil && *s.ProbeRequired {
+				return nil, errors.New("manual settings unavailable in probe mode")
+			}
+			delete(p, "temp_unit")
+			p["probe_rqrd"] = false
+		}
 		if name == "set_temperature" {
 			p["temp"] = n
 		} else {
-			p["time"] = n
+			if profile.venus() {
+				p["total_time"] = n
+			} else {
+				p["time"] = n
+			}
 		}
 	default:
 		return nil, ErrUnsupported
@@ -165,6 +141,12 @@ func fusionStateConfirms(s State, props map[string]any) bool {
 		return false
 	}
 	if duration, ok := props["time"]; ok && (s.DurationSeconds == nil || *s.DurationSeconds != duration.(int)) {
+		return false
+	}
+	if duration, ok := props["total_time"]; ok && (s.DurationSeconds == nil || *s.DurationSeconds != duration.(int)) {
+		return false
+	}
+	if probe, ok := props["probe_rqrd"]; ok && s.ProbeRequired != nil && *s.ProbeRequired != probe.(bool) {
 		return false
 	}
 	if unit, ok := props["temp_unit"]; ok && (s.Fahrenheit == nil || *s.Fahrenheit != unit.(bool)) {
@@ -193,11 +175,6 @@ func (f *Fusion) Command(ctx context.Context, name, value string) (err error) {
 	if !f.cfg.AllowCommands || loggedName == "unsupported" || ((name == "start" || name == "resume") && !f.cfg.AllowStartCommands) {
 		return ErrUnsupported
 	}
-	// The initial implementation is deliberately limited to the known HD928x
-	// protocol family. Other devices remain read-only pending verification.
-	if !strings.HasPrefix(strings.ToUpper(f.cfg.Model), "HD928") {
-		return errors.New("FUSION commands require a configured HD928x model")
-	}
 	setting := name == "set_temperature" || name == "set_duration_seconds"
 	timeout := 40 * time.Second
 	if setting {
@@ -206,12 +183,13 @@ func (f *Fusion) Command(ctx context.Context, name, value string) (err error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	f.port, f.controlPort = "", ""
-	f.incompatiblePorts = false
+	f.ports = fusionPorts{}
+	f.profile = unknown
 	s, err := f.Read(ctx)
 	if err != nil {
 		return errors.New("fresh appliance state unavailable")
 	}
-	// Only validated settings requests can wake a known standby HD928x.
+	// Only validated settings requests can wake a known standby airfryer.
 	// A parked NCP may return only the correlated shadow standby fallback.
 	// The separate shadow wake is non-heating; the cloud acknowledgement
 	// alone does not prove that the appliance is awake.
@@ -219,19 +197,19 @@ func (f *Fusion) Command(ctx context.Context, name, value string) (err error) {
 		if _, err := validateFusionSetting(name, value, s.Fahrenheit); err != nil {
 			return err
 		}
-		if f.incompatiblePorts || (f.port != "" && f.port != "Status") {
+		if f.ports.ambiguous || (f.lastNCPRead && f.profile == unknown) || (!f.lastNCPRead && f.lastProfile == unknown && modelFamily(f.cfg.Model) == unknown) {
 			return errors.New("unsupported FUSION appliance ports")
 		}
 		// Even advertised ports can be stale during sleep. Send the
 		// non-heating power-on request before trying the idle transition.
-		logger.Info("FUSION waking standby appliance via cloud shadow", "ncp_available", f.lastNCPRead, "control_advertised", f.controlPort == "Control")
+		logger.Info("FUSION waking standby appliance via cloud shadow", "ncp_available", f.lastNCPRead, "control_advertised", f.ports.writable(f.profile))
 		s, err = f.wakeSleeping(ctx, logger)
 		if err != nil {
 			return err
 		}
 		if s.Status == "standby" {
 			logger.Info("FUSION waking standby appliance for settings")
-			wake := map[string]any{"status": "idle"}
+			wake := map[string]any{"status": f.profile.idle()}
 			s, err = f.writeAndConfirm(ctx, logger.With("phase", "wake"), wake, wake)
 			if err != nil {
 				return err
@@ -239,14 +217,28 @@ func (f *Fusion) Command(ctx context.Context, name, value string) (err error) {
 			logger.Info("FUSION appliance wake acknowledged and idle confirmed")
 		}
 	}
-	if !f.lastNCPRead || f.port != "Status" || f.controlPort != "Control" {
+	if !f.lastNCPRead || !f.ports.writable(f.profile) {
 		return errors.New("supported FUSION control port or fresh state unavailable")
 	}
-	props, err := fusionCommandProperties(name, value, s)
+	props, err := fusionCommandProperties(name, value, s, f.profile)
 	if err != nil {
 		return err
 	}
+	// Venus stop is a confirmed pause followed by mainmenu, not standby.
+	if name == "stop" && f.profile.venus() && (s.Status == "cooking" || s.Status == "maintain" || s.Status == "user_action") {
+		pause := map[string]any{"status": "pause"}
+		if _, err = f.writeAndConfirm(ctx, logger.With("phase", "stop-pause"), pause, pause); err != nil {
+			return err
+		}
+	}
 	expected := props
+	if setting && f.profile.venus() {
+		expected = make(map[string]any, len(props)+1)
+		for k, v := range props {
+			expected[k] = v
+		}
+		expected["temp_unit"] = *s.Fahrenheit
+	}
 	if name == "start" || name == "resume" {
 		// Confirmation must include the same cooking settings validated before the write.
 		expected = map[string]any{"status": "cooking", "temp": *s.Temperature, "time": *s.DurationSeconds, "temp_unit": *s.Fahrenheit}
@@ -303,14 +295,15 @@ func (f *Fusion) confirmSleepingWake(ctx context.Context, logger *slog.Logger) (
 	defer cancel()
 	for wakeCtx.Err() == nil {
 		f.port, f.controlPort = "", ""
-		f.incompatiblePorts = false
+		f.ports = fusionPorts{}
+		f.profile = unknown
 		s, err := f.Read(wakeCtx)
-		if f.incompatiblePorts || (f.port != "" && f.port != "Status") {
+		if f.ports.ambiguous || (f.lastNCPRead && f.profile == unknown) {
 			return State{}, errors.New("unsupported FUSION appliance ports after wake")
 		}
-		if err == nil && f.lastNCPRead && f.port == "Status" && f.controlPort == "Control" {
+		if err == nil && f.lastNCPRead && f.ports.writable(f.profile) {
 			switch s.Status {
-			case "idle", "setting", "standby":
+			case f.profile.idle(), f.profile.setting(), "standby":
 				logger.Info("FUSION appliance ports restored after wake", "status", s.Status)
 				return s, nil
 			default:
@@ -331,10 +324,11 @@ func (f *Fusion) writeAndConfirm(ctx context.Context, logger *slog.Logger, props
 	if ctx.Err() != nil {
 		return State{}, errors.New("FUSION command canceled before write")
 	}
-	if !f.lastNCPRead || f.port != "Status" || f.controlPort != "Control" {
+	if !f.lastNCPRead || !f.ports.writable(f.profile) {
 		return State{}, errors.New("supported FUSION control port or fresh state unavailable")
 	}
-	cid, err := f.send(ctx, "setPort", f.controlPort, props)
+	profile, port := f.profile, f.controlPort
+	cid, err := f.send(ctx, "setPort", port, props)
 	if err != nil {
 		return State{}, fmt.Errorf("%w: write delivery not confirmed", ErrCommandUnconfirmed)
 	}
@@ -353,7 +347,7 @@ func (f *Fusion) writeAndConfirm(ctx context.Context, logger *slog.Logger, props
 			var data struct {
 				Port string `json:"portName"`
 			}
-			if len(r.Data) > 0 && (json.Unmarshal(r.Data, &data) != nil || (data.Port != "" && data.Port != f.controlPort)) {
+			if len(r.Data) > 0 && (json.Unmarshal(r.Data, &data) != nil || (data.Port != "" && data.Port != port)) {
 				continue
 			}
 			logger.Info("FUSION NCP write acknowledgement", "status", *r.Status)
@@ -365,7 +359,7 @@ func (f *Fusion) writeAndConfirm(ctx context.Context, logger *slog.Logger, props
 			defer cancelConfirm()
 			for confirmCtx.Err() == nil {
 				state, readErr := f.Read(confirmCtx)
-				if readErr == nil && f.lastNCPRead && fusionStateConfirms(state, expected) {
+				if readErr == nil && f.lastNCPRead && f.profile == profile && fusionStateConfirms(state, expected) {
 					return state, nil
 				}
 				select {

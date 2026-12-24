@@ -29,6 +29,8 @@ type fusionCommandFixture struct {
 	silentNCP                                                  bool
 	shadowToken                                                string
 	wakeStatus                                                 string
+	family                                                     family
+	probe                                                      *bool
 	wakes                                                      int
 }
 
@@ -103,6 +105,10 @@ func (r *fusionCommandFixture) Publish(topic string, qos byte, retain bool, payl
 		b, _ := json.Marshal(map[string]any{"cid": cid, "cn": cn, "type": kind, "status": status, "data": data})
 		r.f.messages <- relayMessage{"ncp", b}
 	}
+	statusPort, controlPort := "Status", "Control"
+	if r.family == venus2 {
+		statusPort, controlPort = "venusaf_s", "venusaf_c"
+	}
 	switch p.CN {
 	case "getAllPorts":
 		if r.sleeping {
@@ -115,28 +121,48 @@ func (r *fusionCommandFixture) Publish(topic string, qos byte, retain bool, payl
 			}
 			return doneToken{}
 		}
-		ports := []map[string]string{{"portName": "Status", "direction": "read"}}
+		ports := []map[string]string{{"portName": statusPort, "direction": "read"}}
 		if !r.noPort {
-			ports = append(ports, map[string]string{"portName": "Control", "direction": "write"})
+			ports = append(ports, map[string]string{"portName": controlPort, "direction": "write"})
 		}
-		if r.venus {
+		if r.venus || r.family == venus1 {
 			ports = append(ports, map[string]string{"portName": "devcurst_s", "direction": "read"})
 		}
 		reply(p.CID, p.CN, "response", 0, ports)
 	case "getPort":
-		if p.Data.Port != "Status" {
+		if p.Data.Port == "devcurst_s" {
+			aux := map[string]any{}
+			if r.drawer != nil {
+				aux["drw_opn"] = *r.drawer
+			}
+			if r.probe != nil {
+				aux["probe_rqrd"] = *r.probe
+			}
+			reply(p.CID, p.CN, "response", 0, map[string]any{"portName": p.Data.Port, "properties": aux})
+			return doneToken{}
+		}
+		if p.Data.Port != statusPort {
 			r.t.Fatal("unexpected status port")
 		}
 		props := map[string]any{"status": r.status, "temp": r.temp, "time": r.duration, "cur_time": 300, "temp_unit": false}
+		if r.family.venus() {
+			delete(props, "time")
+			delete(props, "cur_time")
+			props["total_time"] = r.duration
+			props["disp_time"] = 300
+			if r.probe != nil {
+				props["probe_rqrd"] = *r.probe
+			}
+		}
 		if r.unknownUnit || (r.unknownStandbyUnit && r.status == "standby") {
 			delete(props, "temp_unit")
 		}
 		if r.drawer != nil {
 			props["drw_opn"] = *r.drawer
 		}
-		reply(p.CID, p.CN, "response", 0, map[string]any{"portName": "Status", "properties": props})
+		reply(p.CID, p.CN, "response", 0, map[string]any{"portName": statusPort, "properties": props})
 	case "setPort":
-		if p.Data.Port != "Control" {
+		if p.Data.Port != controlPort {
 			r.t.Fatal("unexpected write port")
 		}
 		r.writes = append(r.writes, p.Data.Properties)
@@ -152,6 +178,9 @@ func (r *fusionCommandFixture) Publish(topic string, qos byte, retain bool, payl
 			r.status = p.Data.Properties["status"].(string)
 			if v, ok := p.Data.Properties["temp"]; ok {
 				r.temp = int(v.(float64))
+			}
+			if v, ok := p.Data.Properties["total_time"]; ok {
+				r.duration = int(v.(float64))
 			}
 			if v, ok := p.Data.Properties["time"]; ok {
 				r.duration = int(v.(float64))
@@ -221,7 +250,7 @@ func TestFusionCommandValidation(t *testing.T) {
 		{"stop", "", "standby", nil},
 		{"start", "", "setting", func(_ *Fusion, r *fusionCommandFixture) { r.noPort = true }},
 		{"start", "", "setting", func(_ *Fusion, r *fusionCommandFixture) { r.venus = true }},
-		{"start", "", "setting", func(f *Fusion, _ *fusionCommandFixture) { f.cfg.Model = "unknown" }},
+		{"start", "", "setting", func(f *Fusion, _ *fusionCommandFixture) { f.cfg.Model = "AC1234" }},
 		{"unknown", "credential-fixture", "setting", nil},
 	} {
 		t.Run(tc.name+tc.status, func(t *testing.T) {
@@ -434,5 +463,60 @@ func TestFusionSleepingSilentNCP(t *testing.T) {
 	}
 	if r.wakes != 1 || len(r.writes) != 1 || r.temp != 190 || r.status != "setting" {
 		t.Fatal("sleep wake did not restore operations")
+	}
+}
+
+func TestFusionDetectedVenus(t *testing.T) {
+	for _, profile := range []family{venus1, venus2} {
+		t.Run(string(profile), func(t *testing.T) {
+			f, r := newCommandFixture(t, "standby")
+			f.cfg.Model = "" // observed ports and fields, not model whitelist
+			r.family = profile
+			noProbe := false
+			r.probe = &noProbe
+			r.wakeStatus = "mainmenu"
+			if err := f.Command(context.Background(), "set_duration_seconds", "480"); err != nil {
+				t.Fatal(err)
+			}
+			want := map[string]any{"status": "precook", "total_time": float64(480), "probe_rqrd": false}
+			if r.wakes != 1 || len(r.writes) != 1 || !reflect.DeepEqual(r.writes[0], want) {
+				t.Fatalf("bad Venus settings: %v", r.writes)
+			}
+			if err := f.Command(context.Background(), "set_temperature", "190"); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.Command(context.Background(), "start", ""); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.Command(context.Background(), "stop", ""); err != nil {
+				t.Fatal(err)
+			}
+			if r.status != "mainmenu" || len(r.writes) != 5 || r.writes[3]["status"] != "pause" || r.writes[4]["status"] != "mainmenu" {
+				t.Fatalf("bad Venus sequence %v", r.writes)
+			}
+			state, err := f.Read(context.Background())
+			if err != nil || state.Protocol != "fusion/"+string(profile) || len(state.Capabilities) != 7 {
+				t.Fatalf("bad capabilities: %+v %v", state, err)
+			}
+		})
+	}
+}
+
+func TestFusionAutoDetectSpectre(t *testing.T) {
+	f, r := newCommandFixture(t, "idle")
+	f.cfg.Model = ""
+	if err := f.Command(context.Background(), "set_temperature", "190"); err != nil || len(r.writes) != 1 {
+		t.Fatalf("automatic SPECTRE detection failed: %v", err)
+	}
+}
+func TestVenusHeatingRequiresProbeAndDrawer(t *testing.T) {
+	for _, probe := range []*bool{nil, func() *bool { v := true; return &v }()} {
+		f, r := newCommandFixture(t, "precook")
+		f.cfg.Model = "HD9880"
+		r.family = venus2
+		r.probe = probe
+		if err := f.Command(context.Background(), "start", ""); err == nil || len(r.writes) != 0 {
+			t.Fatal("unsafe Venus heating")
+		}
 	}
 }

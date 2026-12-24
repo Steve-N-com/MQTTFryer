@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -199,5 +200,78 @@ func TestLocalWriteFailureIsUnconfirmed(t *testing.T) {
 	defer a.Close()
 	if err := a.Command(context.Background(), "set_temperature", "180"); !errors.Is(err, ErrCommandUnconfirmed) {
 		t.Fatalf("possibly applied PUT must not be replayed: %v", err)
+	}
+}
+
+func TestLocalVenusDetectionAndCommands(t *testing.T) {
+	status, temp, duration := "mainmenu", 180, 600
+	var paths, writes []string
+	svr := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.Method+" "+r.URL.Path)
+		if !strings.HasSuffix(r.URL.Path, "/venusaf") {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if r.Method == http.MethodPut {
+			body, _ := io.ReadAll(r.Body)
+			writes = append(writes, string(body))
+			var p map[string]any
+			if json.Unmarshal(body, &p) != nil {
+				t.Error("invalid write")
+			}
+			status = p["status"].(string)
+			if v, ok := p["total_time"]; ok {
+				duration = int(v.(float64))
+			}
+			if v, ok := p["temp"]; ok {
+				temp = int(v.(float64))
+			}
+		}
+		fmt.Fprintf(w, `{"status":%q,"temp":%d,"total_time":%d,"disp_time":300,"temp_unit":false,"drw_opn":false,"probe_rqrd":false}`, status, temp, duration)
+	}))
+	defer svr.Close()
+	d := fixtureConfig(t, svr)
+	d.AllowCommands = true
+	d.EncryptionKey = ""
+	a, err := NewSpectre(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	state, err := a.Read(context.Background())
+	if err != nil || state.Protocol != "local/venus2" || len(paths) != 2 || !strings.HasSuffix(paths[0], "/airfryer") {
+		t.Fatalf("detection %v %v %v", state, err, paths)
+	}
+	if err := a.Command(context.Background(), "set_duration_seconds", "480"); err != nil {
+		t.Fatal(err)
+	}
+	if len(writes) != 1 || writes[0] != `{"probe_rqrd":false,"status":"precook","total_time":480}` {
+		t.Fatalf("bad local write %v", writes)
+	}
+	if err := a.Command(context.Background(), "start", ""); err == nil {
+		t.Fatal("local heating enabled")
+	}
+	status = "cooking"
+	if err := a.Command(context.Background(), "stop", ""); err != nil {
+		t.Fatal(err)
+	}
+	if len(writes) != 3 || writes[1] != `{"status":"pause"}` || writes[2] != `{"status":"mainmenu"}` {
+		t.Fatalf("bad local stop %v", writes)
+	}
+}
+
+func TestLocalDetectionDoesNotProbeAfterAuthenticationFailure(t *testing.T) {
+	n := 0
+	svr := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { n++; w.WriteHeader(http.StatusForbidden) }))
+	defer svr.Close()
+	d := fixtureConfig(t, svr)
+	d.EncryptionKey = ""
+	a, err := NewSpectre(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	if _, err := a.Read(context.Background()); err == nil || n != 1 {
+		t.Fatal("detection probed after authentication failure")
 	}
 }

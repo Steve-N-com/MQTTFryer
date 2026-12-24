@@ -218,3 +218,22 @@ func TestRelayAuthorizationAndRefresh(t *testing.T) {
 		t.Fatal("relay authorization failed")
 	}
 }
+
+func TestExpandedAirfryerCandidates(t *testing.T) {
+	for _, model := range []string{"HD9200", "HD9255", "HD928X", "HD9875/90", "HD9880", "NA350", "HD9650"} {
+		a := Appliance{Model: model}
+		if !a.Supported() || a.DetectedModel() == "" {
+			t.Fatalf("missing model %s", model)
+		}
+	}
+	for _, model := range []string{"AC1234", "HD92850", "NX0950"} {
+		a := Appliance{Model: model}
+		if a.Supported() {
+			t.Fatalf("non-Airfryer accepted %s", model)
+		}
+	}
+	a := Appliance{Name: "Fixture HD9285"}
+	if !a.Supported() || a.DetectedModel() != "" {
+		t.Fatal("friendly name must not be stored as model")
+	}
+}

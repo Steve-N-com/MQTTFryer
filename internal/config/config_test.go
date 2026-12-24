@@ -267,7 +267,7 @@ func TestFusionCommandOptions(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := s.Get()
-	c.Devices = []Device{{Name: "fryer", Location: "room", Model: "HD9285", Adapter: "fusion", AllowCommands: true}}
+	c.Devices = []Device{{Name: "fryer", Location: "room", Model: "HD9880", Adapter: "fusion", AllowCommands: true}}
 	if err = s.Update(c); err != nil {
 		t.Fatal(err)
 	}
@@ -288,11 +288,28 @@ func TestFusionCommandOptions(t *testing.T) {
 	if c.Validate() == nil {
 		t.Fatal("local start unexpectedly enabled")
 	}
-	if err := s.ProvisionCloud("room/fryer", "fixture-thing", "fixture-refresh"); err != nil {
+	if err := s.ProvisionCloud("room/fryer", "fixture-thing", "fixture-refresh", "HD9875"); err != nil {
 		t.Fatal(err)
 	}
 	d := s.Get().Devices[0]
+	if d.Model != "HD9875" {
+		t.Fatal("provisioned model was not saved")
+	}
 	if d.AllowCommands || d.AllowStartCommands {
 		t.Fatal("reprovision retained command permissions")
+	}
+}
+
+func TestAutomaticTransport(t *testing.T) {
+	if d := (Device{}).Defaults(); d.Adapter != "spectre" {
+		t.Fatal("wrong local default")
+	}
+	d := Device{CloudThing: "fixture-thing", CloudRefreshToken: "fixture-token"}
+	if d.Defaults().Adapter != "fusion" {
+		t.Fatal("cloud credentials did not select relay")
+	}
+	d.Adapter = "spectre"
+	if d.Defaults().Adapter != "spectre" {
+		t.Fatal("explicit transport overridden")
 	}
 }

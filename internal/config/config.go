@@ -83,6 +83,9 @@ func (d Device) Key() string { return d.Location + "/" + d.Name }
 func (d Device) Defaults() Device {
 	if d.Adapter == "" {
 		d.Adapter = "spectre"
+		if d.CloudThing != "" && d.CloudRefreshToken != "" {
+			d.Adapter = "fusion"
+		}
 	}
 	if d.Scheme == "" {
 		d.Scheme = "http"
@@ -179,9 +182,6 @@ func (c Config) Validate() error {
 		if d.Adapter == "fusion" && d.CloudThing != "" && !ValidThing(d.CloudThing) {
 			return errors.New("invalid FUSION thing name")
 		}
-		if d.Adapter == "fusion" && d.AllowCommands && !strings.HasPrefix(strings.ToUpper(d.Model), "HD928") {
-			return errors.New("FUSION commands require a configured HD928x model")
-		}
 		if d.AllowStartCommands && (!d.AllowCommands || d.Adapter != "fusion") {
 			return errors.New("start commands require FUSION and allow_commands")
 		}
@@ -253,6 +253,9 @@ func Open(dir string) (*Store, error) {
 		return nil, err
 	}
 	c.MQTT.RetrySeconds = c.MQTT.RetryIntervalSeconds()
+	for i := range c.Devices {
+		c.Devices[i].Adapter = c.Devices[i].Defaults().Adapter
+	}
 	s.cfg = c
 	s.writable = probeWritable(dir)
 	return s, nil
@@ -310,8 +313,17 @@ func (s *Store) UpdateSecrets(c Config, secrets Secrets) error {
 	return s.updateSecrets(c, secrets)
 }
 
+// Only a model code, not an appliance label or other account data, is saved.
+var provisionedModelPattern = regexp.MustCompile(`^(?:HD9[0-9]{2}[0-9X]|NA[0-9]{3})$`)
+
+func applyProvisionedModel(d *Device, model []string) {
+	if len(model) > 0 && provisionedModelPattern.MatchString(model[0]) {
+		d.Model = model[0]
+	}
+}
+
 // Provision updates only the selected saved device, atomically.
-func (s *Store) Provision(key, id, secret, aes string) error {
+func (s *Store) Provision(key, id, secret, aes string, model ...string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	c := s.cfg
@@ -322,6 +334,7 @@ func (s *Store) Provision(key, id, secret, aes string) error {
 				return errors.New("configure the local address first")
 			}
 			c.Devices[i].Adapter = "spectre"
+			applyProvisionedModel(&c.Devices[i], model)
 			values := DeviceSecrets{ClientID: &id, ClientSecret: &secret}
 			if aes != "" {
 				values.EncryptionKey = &aes
@@ -333,7 +346,7 @@ func (s *Store) Provision(key, id, secret, aes string) error {
 }
 
 // ProvisionCloud is called only after explicit user confirmation.
-func (s *Store) ProvisionCloud(key, thing, refresh string) error {
+func (s *Store) ProvisionCloud(key, thing, refresh string, model ...string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !ValidThing(thing) || refresh == "" {
@@ -344,6 +357,7 @@ func (s *Store) ProvisionCloud(key, thing, refresh string) error {
 	for i := range c.Devices {
 		if c.Devices[i].Key() == key {
 			c.Devices[i].Adapter = "fusion"
+			applyProvisionedModel(&c.Devices[i], model)
 			c.Devices[i].AllowCommands = false
 			c.Devices[i].AllowStartCommands = false
 			return s.updateSecrets(c, Secrets{Devices: map[string]DeviceSecrets{key: {CloudThing: &thing, CloudRefreshToken: &refresh}}})
@@ -416,6 +430,15 @@ func (s *Store) updateSecrets(c Config, secrets Secrets) (err error) {
 	for i := range c.Devices {
 		d := &c.Devices[i]
 		p := old[d.Key()]
+		if d.Adapter == "" {
+			d.Adapter = p.Adapter
+			if d.Adapter == "" {
+				d.Adapter = d.Defaults().Adapter
+			}
+			if v, ok := secrets.Devices[d.Key()]; ok && p.Adapter == "" && v.CloudThing != nil && *v.CloudThing != "" && v.CloudRefreshToken != nil && *v.CloudRefreshToken != "" {
+				d.Adapter = "fusion"
+			}
+		}
 		if p.Adapter == "fusion" && d.Adapter == "fusion" {
 			d.CloudThing, d.CloudRefreshToken = p.CloudThing, p.CloudRefreshToken
 		} else {

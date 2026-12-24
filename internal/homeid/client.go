@@ -26,7 +26,7 @@ const clientID = "-u6aTznrxp9_9e_0a57CpvEG"
 const redirectURI = "com.philips.ka.oneka.app.prod://oauthredirect"
 const scope = "openid profile email offline_access DI.Account.read DI.AccountProfile.read DI.AccountGeneralConsent.read DI.GeneralConsent.read subscriptions consent profile_extended DI.AccountSubscription.read"
 
-var modelPattern = regexp.MustCompile(`(?i)HD(9285|9280|928X|9255)`)
+var modelPattern = regexp.MustCompile(`(?i)\b(?:HD9[0-9]{2}[0-9X]|NA[0-9]{3})\b`)
 
 type Client struct {
 	http                          *http.Client
@@ -72,8 +72,11 @@ func (a Appliance) Credentials() Credentials {
 	}
 	return c
 }
+func (a Appliance) DetectedModel() string {
+	return strings.ToUpper(modelPattern.FindString(strings.ReplaceAll(a.Model+" "+a.ModelName, "_", " ")))
+}
 func (a Appliance) Supported() bool {
-	return modelPattern.MatchString(a.Model + " " + a.ModelName + " " + a.Name + " " + a.FriendlyName)
+	return modelPattern.MatchString(strings.ReplaceAll(a.Model+" "+a.ModelName+" "+a.Name+" "+a.FriendlyName, "_", " "))
 }
 func New() *Client {
 	jar, _ := cookiejar.New(nil)

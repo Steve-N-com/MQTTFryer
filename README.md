@@ -2,7 +2,7 @@
 
 A standalone Go bridge from compatible Philips Airfryers to MQTT. GPL-3.0.
 
-**Experimental: local SPECTRE API for HD9285/HD9280/HD9255, tested with simulated HTTP/TLS appliances only. No physical appliance or firmware compatibility has been verified.** LAN discovery, HomeID credential import and non-start settings are also experimental. FUSION cloud relay and its optional HD928x commands are experimental and have not been verified against a physical appliance. Remote heating is disabled by default.
+**Experimental:** MQTTFryer detects SPECTRE and Venus 1/2 Airfryer protocols from authenticated local GET responses or FUSION advertised NCP interfaces and telemetry. The HD9285 cloud wake path has received user device testing; other model combinations are simulated only. Remote heating remains disabled by default.
 
 ## Quick start
 
@@ -26,7 +26,7 @@ MQTTFryer writes timestamped structured logs to standard output (available in Po
 
 ## FUSION cloud relay (experimental)
 
-Cloud-only HD9285 firmware (including 1.6.2/0.6.8) may report no local credentials. Save an Airfryer name and location, sign in with HomeID, select the matching **FUSION cloud relay** entry and confirm. A local host is optional. No migration API is invoked for this option. The relay uses HomeID OAuth refresh and the EU Philips AWS IoT WSS broker, then reads the selected thing's shadow and NCP status port. It publishes the same validated telemetry topics as local mode. Cloud polling is capped at one automatic read per 60 seconds when idle or 20 seconds when cooking (retry at least 30 seconds). For an HD928x reporting standby, a requested temperature or duration change can wake it without heating. The relay sends one cloud shadow power-on request and waits for acknowledgement and fresh supported NCP ports even if ports were previously advertised; then it uses the NCP idle transition if needed. HD928x FUSION commands require a separate explicit opt-in (see below). Cloud connectivity and the unofficial vendor protocol are required. No physical or live-cloud verification has been performed.
+Cloud-only HD9285 firmware (including 1.6.2/0.6.8) may report no local credentials. Save an Airfryer name and location, sign in with HomeID, select the matching **FUSION cloud relay** entry and confirm. A local host is optional. No migration API is invoked for this option. The relay uses HomeID OAuth refresh and the EU Philips AWS IoT WSS broker, then reads the selected thing's shadow and NCP status port. It publishes the same validated telemetry topics as local mode. Cloud polling is capped at one automatic read per 60 seconds when idle or 20 seconds when cooking (retry at least 30 seconds). For a recognized Airfryer reporting standby, a requested temperature or duration change can wake it without heating. The relay sends one cloud shadow power-on request and waits for acknowledgement and fresh supported NCP ports even if ports were previously advertised; then it uses the detected family’s idle/mainmenu transition if needed. FUSION commands require a separate explicit opt-in (see below). Cloud connectivity and the unofficial vendor protocol are required. Physical verification is limited to the HD9285 cloud wake path.
 
 A writable private configuration directory is required to persist rotated refresh tokens (file mode 0600). The `fusion` adapter uses write-only `cloud_thing` and `cloud_refresh_token` settings; normally these are populated by the HomeID web flow. Each cloud device needs a separate HomeID sign-in. Never commit or share the runtime configuration. Re-run HomeID setup if a token is revoked. Local `spectre` devices continue to work independently.
 
@@ -39,7 +39,7 @@ Credentials are stored only in the mounted configuration, not in source or logs.
 ## HomeID setup and LAN discovery
 
 1. Pair the device in the official HomeID app and complete any account registration and consent there.
-2. In the web interface, use **Discover on LAN** or enter the device's address manually. Discovery searches mDNS HTTP/HTTPS advertisements for known SPECTRE models. Verify the advertised address independently; results are unauthenticated. On Linux, Docker host networking may be needed for multicast: remove the port mapping and add `network_mode: host` to the compose service, keeping the web listener on loopback where possible.
+2. In the web interface, use **Discover on LAN** or enter the device's address manually. Discovery searches mDNS HTTP/HTTPS advertisements for HD9xxx and NA-series candidate models. Verify the advertised address independently; results are unauthenticated. On Linux, Docker host networking may be needed for multicast: remove the port mapping and add `network_mode: host` to the compose service, keeping the web listener on loopback where possible.
 3. Save the device configuration. Configure HTTPS certificate trust or legacy HTTP key handling as described above.
 4. Choose the saved device in **HomeID credential setup**, request an email code, and verify it locally. Select the corresponding appliance and save its local credentials. The bridge uses HomeID's public mobile OAuth client and PKCE, authenticating directly with the vendor. For local mode only per-device credentials are written; email, OTP and temporary cloud tokens are discarded. FUSION mode stores a refresh token and thing name in the private configuration. No account data is transmitted to MQTT.
 5. Check the bridge status. If the cloud does not return local credentials or authentication fails, use manual credential setup. For eligible IoT registry entries without local credentials, the UI offers a separate confirmation to request credentials via the manufacturer migration API. Its real-world effect is unverified and it may affect cloud registration; use manual setup if you do not accept that risk. For FUSION firmware, select the cloud relay entry instead of migration. Do not send account passwords, OTPs, keys or unredacted logs in public issues.
@@ -68,6 +68,9 @@ Base: `<topic_prefix>/<location>/<name>`. The default prefix is `airfryer`. Ever
 |---|---|
 | `available` | `online` / `offline` |
 | `state` | JSON snapshot |
+| `protocol` | detected transport/family, e.g. fusion/spectre, fusion/venus1, local/venus2 or unknown |
+| `capabilities` | JSON array of detected commands enabled by configuration and available telemetry |
+| `probe_required` | Venus probe mode flag when reported |
 | `status` | appliance status, e.g. standby, idle, cooking, pause, finish |
 | `temperature` | target temperature in the appliance-reported unit |
 | `current_temperature` | current temperature, when available |
@@ -80,10 +83,22 @@ Base: `<topic_prefix>/<location>/<name>`. The default prefix is `airfryer`. Ever
 | `pause`, `stop` | experimental empty-payload commands; require `allow_commands: true` |
 | `set_temperature` | experimental integer target in current device unit (40–200 °C or 104–392 °F) |
 | `set_duration_seconds` | experimental duration, 60–3600 seconds in whole minutes |
-| `start`, `resume` | experimental empty-payload FUSION HD928x commands; require both command flags |
+| `start`, `resume` | experimental empty-payload FUSION commands; require both command flags |
 | `command_result` | non-retained `<command>: accepted/rejected/unconfirmed` result |
 
-Pause/stop and setting commands first read current device state. Settings writes require idle/setting and the current reported temperature unit. HD928x FUSION can first wake from standby: for a fresh NCP standby status or a correlated shadow power-off fallback, it sends a shadow power-on request, requires a correlated cloud acknowledgement and rediscovers supported ports. If the device still reports standby, it sends idle, requires a correlated NCP acknowledgement and confirmed idle state, then applies the setting. If wake fails or is unconfirmed, it does not send the setting. No heating is started. Both adapters default to read-only; local SPECTRE supports non-start commands only. FUSION writes initially support the HD928x family with advertised `Status` read and `Control` write ports (not Venus). Set the actual model, e.g. HD9285, and explicitly opt in per device:
+Pause/stop and setting commands first read current device state. Automatic detection selects the following conservative profiles:
+
+| Family | Typical models | Local read endpoint | FUSION read/write ports | Settings / wake |
+|---|---|---|---|---|
+| SPECTRE | HD920x, HD925x, HD928x | airfryer | Status / Control | setting / idle |
+| Venus 1 | HD987x | venus1af | Status / Control, Venus telemetry | precook / mainmenu |
+| Venus 2 | HD988x | venusaf | venusaf_s / venusaf_c | precook / mainmenu |
+
+Models are hints, not a command whitelist; compatible observed interfaces and telemetry are required. Ambiguous, contradictory, or unrecognized protocols remain read-only. Local discovery uses authenticated read-only requests, caches the endpoint, and only tries alternative endpoints after HTTP 404/405; it never downgrades TLS or probes with writes. HomeID provisioning selects the transport (local or cloud) and records the model code when supplied. If adapter is omitted in a mounted configuration, complete cloud credentials select FUSION; otherwise local is selected. There is no automatic transport fallback, since credentials cannot be safely interchanged. NA-series discovery is a candidate listing, not a guarantee of compatibility.
+
+FUSION standby settings can wake via a confirmed cloud shadow power-on followed by profile-specific idle/mainmenu, only if the device has a recognized model or has been positively identified by live telemetry. The Venus duration field is total_time; settings omit temp_unit on Venus but confirmation must preserve the reported unit. Venus stop confirms pause before mainmenu when cooking. FUSION writes require advertised matching read and write ports, correlated acknowledgements and fresh confirmed state. Venus auxiliary drawer/probe data is read when advertised and needed, and remote heating requires a confirmed closed drawer and manual non-probe mode. Local Venus non-start writes require fresh confirmation; local heating remains disabled. No heating is started by wake or settings commands.
+
+Set the actual model if known (helpful when waking a sleeping appliance before discovery). Both adapters default to read-only; explicitly opt in per device:
 
 ```yaml
 devices:
@@ -94,9 +109,9 @@ devices:
     # Keep the existing location, name and private HomeID configuration.
 ```
 
-Set `allow_start_commands: true` only if you deliberately want remote heating; non-start commands must also be enabled. Start requires the appliance to already be in setting state; resume requires pause. Both require a fresh confirmed closed drawer and valid reported temperature, unit and duration; resume also requires valid remaining time. Start/resume never wake the appliance. No keep-warm command is implemented. An ordered settings-plus-start batch can be explicitly requested through the shared command topic below. Both flags are editable in the web interface and cleared on HomeID reprovisioning. Only use remote heating while present and supervising the appliance. Restrict command topics to trusted MQTT clients with broker authentication and ACLs; use verified TLS. Never rely on this integration for safety or emergency stop.
+Set `allow_start_commands: true` only if you deliberately want remote heating; non-start commands must also be enabled. Start requires the appliance to already be in setting (SPECTRE) or precook (Venus); resume requires pause. Both require a fresh confirmed closed drawer and valid reported temperature, unit and duration; resume also requires valid remaining time. Start/resume never wake the appliance. No keep-warm command is implemented. An ordered settings-plus-start batch can be explicitly requested through the shared command topic below. Both flags are editable in the web interface and cleared on HomeID reprovisioning. Only use remote heating while present and supervising the appliance. Restrict command topics to trusted MQTT clients with broker authentication and ACLs; use verified TLS. Never rely on this integration for safety or emergency stop.
 
-FUSION writes require a correlated NCP acknowledgement with status 0 and a subsequent fresh NCP status read confirming the requested state/value. `unconfirmed` means a write may have taken effect but acknowledgement or state confirmation was missing. Check the physical appliance; do not blindly resend. SPECTRE `accepted` indicates a valid HTTP acknowledgement only. Individual command topics do not retry. Ordered batches retry eligible errors as described below. An uncertain write is never automatically replayed. Broker replays marked retained or duplicate are ignored, and queued commands expire after 10 seconds or broker disconnect. Never publish retained commands (MQTT 3 brokers may forward live retained publishes without the retained flag).
+FUSION writes require a correlated NCP acknowledgement with status 0 and a subsequent fresh NCP status read confirming the requested state/value. `unconfirmed` means a write may have taken effect but acknowledgement or state confirmation was missing. Check the physical appliance; do not blindly resend. Local SPECTRE `accepted` indicates a valid HTTP acknowledgement only; local Venus also requires fresh state confirmation. Individual command topics do not retry. Ordered batches retry eligible errors as described below. An uncertain write is never automatically replayed. Broker replays marked retained or duplicate are ignored, and queued commands expire after 10 seconds or broker disconnect. Never publish retained commands (MQTT 3 brokers may forward live retained publishes without the retained flag).
 
 ### Ordered device command batches
 
