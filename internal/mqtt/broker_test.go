@@ -37,6 +37,11 @@ func startTestBroker(t *testing.T, addr string, code byte) (func(), <-chan strin
 	if err != nil {
 		t.Fatal(err)
 	}
+	return startTestBrokerListener(t, listener, code)
+}
+
+func startTestBrokerListener(t *testing.T, listener net.Listener, code byte) (func(), <-chan string) {
+	t.Helper()
 	var mu sync.Mutex
 	var active net.Conn
 	stopped := false

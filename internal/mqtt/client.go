@@ -148,7 +148,7 @@ func Run(ctx context.Context, c config.Config, monitor *Monitor, store *config.S
 	brokerDone := make(chan struct{})
 	go func() {
 		defer close(brokerDone)
-		runBroker(ctx, opts, time.Duration(c.MQTT.RetryIntervalSeconds())*time.Second, monitor, func(client paho.Client) {
+		runBroker(ctx, opts, c.MQTT, time.Duration(c.MQTT.RetryIntervalSeconds())*time.Second, monitor, func(client paho.Client) {
 			setActive(client)
 			onConnected(client)
 		}, func() { setActive(nil) }, func() {

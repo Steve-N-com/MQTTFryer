@@ -46,6 +46,20 @@ Credentials are stored only in the mounted configuration, not in source or logs.
 
 Discovery and HomeID sign-in are optional and only available in writable mode. Local-mode devices have no continuous cloud connection. The HomeID APIs are unofficial and may change independently of this project.
 
+## MQTT TLS
+
+Use `tls: true` and your broker's TLS port (commonly 8883). By default the broker certificate is verified using the container's system trust store and configured broker hostname. For a private CA, copy **only the public CA certificate(s)** in PEM format into the mounted configuration directory, readable by UID 10001. Example (merge into the existing MQTT configuration):
+
+```yaml
+mqtt:
+  tls: true
+  tls_ca_file: "/config/mqtt-ca.pem"
+  tls_server_name: ""
+  tls_insecure_skip_verify: false
+```
+
+The CA file supplements the system trust store; it is reloaded on each connection attempt and must be an absolute path inside the container (maximum 1 MiB). A missing or invalid file prevents TLS connections until corrected. An optional `tls_server_name` overrides the hostname used for verification and TLS SNI, useful when connecting by IP to a certificate with a DNS name. TLS 1.2 or newer is required. All three options are available in the authenticated web UI. Keep verification enabled; `tls_insecure_skip_verify: true` is an explicit unsafe diagnostic override that permits broker impersonation and credential theft, and produces a startup warning. No plaintext fallback is attempted. Logs and the status UI distinguish untrusted authorities, hostname mismatches, expired/not-yet-valid certificates and CA file errors without printing certificate details or paths. CA changes are picked up when reconnecting; restart to force an already-connected session to use a changed CA.
+
 ## MQTT topics
 
 Base: `<topic_prefix>/<location>/<name>`. The default prefix is `airfryer`. Every state topic is retained; missing optional fields clear the old retained value. Use both the bridge and device availability topics to determine whether state is fresh.

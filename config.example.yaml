@@ -7,6 +7,9 @@ mqtt:
   client_id: "mqttfryer"
   qos: 1
   tls: false
+  tls_ca_file: "" # Absolute container path, e.g. /config/mqtt-ca.pem
+  tls_server_name: "" # Defaults to broker hostname
+  tls_insecure_skip_verify: false # Unsafe; leave false
   retry_seconds: 30
 web:
   listen: "127.0.0.1:8080"

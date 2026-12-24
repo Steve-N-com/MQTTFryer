@@ -1,6 +1,8 @@
 package web
 
 import (
+	"bytes"
+	"encoding/json"
 	"github.com/Steve-N-com/MQTTFryer/internal/config"
 	"net/http"
 	"net/http/httptest"
@@ -77,5 +79,43 @@ func TestSetupRequiresAuthenticationAndCSRF(t *testing.T) {
 		if out.Code != 403 {
 			t.Fatalf("%s without CSRF: %d", path, out.Code)
 		}
+	}
+}
+
+func TestMQTTTLSWebConfiguration(t *testing.T) {
+	store, err := config.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pw := "fixture-admin-password"
+	if err := store.UpdateSecrets(store.Get(), config.Secrets{WebPassword: &pw}); err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{Store: store}
+	c := store.Get()
+	c.MQTT.TLS = true
+	c.MQTT.TLSCAFile = "/config/fixture-ca.pem"
+	c.MQTT.TLSServerName = "broker.example.test"
+	c.MQTT.TLSInsecureSkipVerify = true
+	body, err := json.Marshal(map[string]any{"config": c})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPut, "/api/config", bytes.NewReader(body))
+	req.SetBasicAuth("admin", pw)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-MQTTFryer-Config", "1")
+	out := httptest.NewRecorder()
+	s.ServeHTTP(out, req)
+	if out.Code != http.StatusNoContent {
+		t.Fatalf("save failed: %d", out.Code)
+	}
+	req = httptest.NewRequest(http.MethodGet, "/api/config", nil)
+	req.SetBasicAuth("admin", pw)
+	out = httptest.NewRecorder()
+	s.ServeHTTP(out, req)
+	var result struct{ Config config.Config }
+	if out.Code != 200 || json.Unmarshal(out.Body.Bytes(), &result) != nil || result.Config.MQTT != c.MQTT {
+		t.Fatal("TLS settings absent or incorrect in API response")
 	}
 }

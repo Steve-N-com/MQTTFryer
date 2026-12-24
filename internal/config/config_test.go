@@ -228,3 +228,35 @@ func TestMQTTRetryInterval(t *testing.T) {
 		t.Fatal("retry interval not persisted")
 	}
 }
+
+func TestMQTTTLSOptions(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := s.Get()
+	if c.MQTT.TLSInsecureSkipVerify || c.MQTT.TLSCAFile != "" || c.MQTT.TLSServerName != "" {
+		t.Fatal("unsafe TLS defaults")
+	}
+	c.MQTT.TLS = true
+	c.MQTT.TLSCAFile = "relative.pem"
+	if c.Validate() == nil {
+		t.Fatal("relative CA path accepted")
+	}
+	c.MQTT.TLSCAFile = "/config/fixture-ca.pem"
+	c.MQTT.TLSServerName = "https://broker.example.test"
+	if c.Validate() == nil {
+		t.Fatal("URL accepted as TLS hostname")
+	}
+	c.MQTT.TLSServerName = "broker.example.test"
+	if err := s.Update(c); err != nil {
+		t.Fatal(err)
+	}
+	next, err := Open(filepath.Dir(s.path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if next.Get().MQTT != c.MQTT {
+		t.Fatal("TLS settings did not persist")
+	}
+}

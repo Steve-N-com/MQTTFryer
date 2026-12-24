@@ -20,15 +20,18 @@ import (
 )
 
 type MQTT struct {
-	Host         string `yaml:"host" json:"host"`
-	Port         int    `yaml:"port" json:"port"`
-	Username     string `yaml:"username" json:"username"`
-	Password     string `yaml:"password" json:"-"`
-	TopicPrefix  string `yaml:"topic_prefix" json:"topic_prefix"`
-	ClientID     string `yaml:"client_id" json:"client_id"`
-	QoS          byte   `yaml:"qos" json:"qos"`
-	TLS          bool   `yaml:"tls" json:"tls"`
-	RetrySeconds int    `yaml:"retry_seconds" json:"retry_seconds"`
+	Host                  string `yaml:"host" json:"host"`
+	Port                  int    `yaml:"port" json:"port"`
+	Username              string `yaml:"username" json:"username"`
+	Password              string `yaml:"password" json:"-"`
+	TopicPrefix           string `yaml:"topic_prefix" json:"topic_prefix"`
+	ClientID              string `yaml:"client_id" json:"client_id"`
+	QoS                   byte   `yaml:"qos" json:"qos"`
+	TLS                   bool   `yaml:"tls" json:"tls"`
+	TLSCAFile             string `yaml:"tls_ca_file" json:"tls_ca_file"`
+	TLSServerName         string `yaml:"tls_server_name" json:"tls_server_name"`
+	TLSInsecureSkipVerify bool   `yaml:"tls_insecure_skip_verify" json:"tls_insecure_skip_verify"`
+	RetrySeconds          int    `yaml:"retry_seconds" json:"retry_seconds"`
 }
 type Web struct {
 	Listen       string `yaml:"listen" json:"listen"`
@@ -113,6 +116,14 @@ func (c Config) Validate() error {
 	}
 	if seconds := c.MQTT.RetryIntervalSeconds(); seconds < 1 || seconds > 86400 {
 		return errors.New("MQTT retry interval must be 1–86400 seconds")
+	}
+	if c.MQTT.TLSCAFile != "" && (!filepath.IsAbs(c.MQTT.TLSCAFile) || strings.ContainsRune(c.MQTT.TLSCAFile, 0)) {
+		return errors.New("MQTT TLS CA file must be an absolute container path")
+	}
+	if name := c.MQTT.TLSServerName; name != "" && net.ParseIP(name) == nil {
+		if len(name) > 253 || strings.ContainsAny(name, "/\\@?#: []\t\r\n") || strings.ContainsRune(name, 0) {
+			return errors.New("MQTT TLS server name must be a hostname or IP address")
+		}
 	}
 	if c.MQTT.TopicPrefix == "" || strings.ContainsAny(c.MQTT.TopicPrefix, "+#") {
 		return errors.New("invalid MQTT topic prefix")
