@@ -16,6 +16,22 @@ import (
 
 // HD928x uses Status and Control. Do not guess a writable port or use this
 // mapping for Venus appliances, whose status transitions differ.
+func incompatibleFusionPorts(data json.RawMessage) bool {
+	var ports []struct {
+		Name string `json:"portName"`
+	}
+	if json.Unmarshal(data, &ports) != nil {
+		return true
+	}
+	for _, p := range ports {
+		switch p.Name {
+		case "venusaf_s", "venusaf_c", "devcurst_s":
+			return true
+		}
+	}
+	return false
+}
+
 func findFusionControlPort(data json.RawMessage) string {
 	var ports []struct {
 		Name      string `json:"portName"`
@@ -185,33 +201,46 @@ func (f *Fusion) Command(ctx context.Context, name, value string) (err error) {
 	setting := name == "set_temperature" || name == "set_duration_seconds"
 	timeout := 40 * time.Second
 	if setting {
-		timeout = 60 * time.Second // allow wake and settings acknowledgement/confirmation
+		timeout = 90 * time.Second // allow shadow wake, rediscovery and NCP confirmation
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	f.port, f.controlPort = "", ""
+	f.incompatiblePorts = false
 	s, err := f.Read(ctx)
 	if err != nil {
 		return errors.New("fresh appliance state unavailable")
 	}
-	if !f.lastNCPRead || f.port != "Status" || f.controlPort != "Control" {
-		return errors.New("supported FUSION control port or fresh state unavailable")
-	}
-	// Only a requested settings change can wake an appliance from a fresh,
-	// correlated standby status. Require a real advertised Control port and
-	// positive wake acknowledgement plus a fresh idle status before settings.
-	// No shadow writes, automatic heating or automatic retries.
-	if setting && s.Status == "standby" {
+	// Only validated settings requests can wake a known standby HD928x.
+	// A parked NCP may return only the correlated shadow standby fallback.
+	// The separate shadow wake is non-heating; the cloud acknowledgement
+	// alone does not prove that the appliance is awake.
+	if setting && s.Available && s.Status == "standby" {
 		if _, err := validateFusionSetting(name, value, s.Fahrenheit); err != nil {
 			return err
 		}
-		logger.Info("FUSION waking standby appliance for settings")
-		wake := map[string]any{"status": "idle"}
-		s, err = f.writeAndConfirm(ctx, logger.With("phase", "wake"), wake, wake)
+		if f.incompatiblePorts || (f.port != "" && f.port != "Status") {
+			return errors.New("unsupported FUSION appliance ports")
+		}
+		// Even advertised ports can be stale during sleep. Send the
+		// non-heating power-on request before trying the idle transition.
+		logger.Info("FUSION waking standby appliance via cloud shadow", "ncp_available", f.lastNCPRead, "control_advertised", f.controlPort == "Control")
+		s, err = f.wakeSleeping(ctx, logger)
 		if err != nil {
 			return err
 		}
-		logger.Info("FUSION appliance wake acknowledged and idle confirmed")
+		if s.Status == "standby" {
+			logger.Info("FUSION waking standby appliance for settings")
+			wake := map[string]any{"status": "idle"}
+			s, err = f.writeAndConfirm(ctx, logger.With("phase", "wake"), wake, wake)
+			if err != nil {
+				return err
+			}
+			logger.Info("FUSION appliance wake acknowledged and idle confirmed")
+		}
+	}
+	if !f.lastNCPRead || f.port != "Status" || f.controlPort != "Control" {
+		return errors.New("supported FUSION control port or fresh state unavailable")
 	}
 	props, err := fusionCommandProperties(name, value, s)
 	if err != nil {
@@ -224,6 +253,76 @@ func (f *Fusion) Command(ctx context.Context, name, value string) (err error) {
 	}
 	_, err = f.writeAndConfirm(ctx, logger.With("phase", "command"), props, expected)
 	return err
+}
+
+// wakeSleeping uses the HomeID shadow power-on operation, not a cooking
+// command. Never repeat the write; rediscover ports and require fresh NCP
+// telemetry after the correlated shadow acknowledgement.
+func (f *Fusion) wakeSleeping(ctx context.Context, logger *slog.Logger) (State, error) {
+	if ctx.Err() != nil || f.client == nil || !f.client.IsConnectionOpen() {
+		return State{}, errors.New("FUSION wake canceled or disconnected")
+	}
+	token, err := randomHex(8)
+	if err != nil {
+		return State{}, err
+	}
+	body, _ := json.Marshal(map[string]any{"clientToken": token, "state": map[string]any{"desired": map[string]bool{"powerOn": true}}})
+	if err := waitRelay(ctx, f.client.Publish(f.shadow()+"/update", 1, false, body)); err != nil {
+		return State{}, fmt.Errorf("%w: shadow wake delivery not confirmed", ErrCommandUnconfirmed)
+	}
+	ackCtx, cancelAck := context.WithTimeout(ctx, 8*time.Second)
+	defer cancelAck()
+	for {
+		select {
+		case <-ackCtx.Done():
+			return State{}, fmt.Errorf("%w: shadow wake acknowledgement missing", ErrCommandUnconfirmed)
+		case msg := <-f.messages:
+			if msg.kind != "shadow_event" && msg.kind != "shadow_update_rejected" {
+				continue
+			}
+			var reply struct {
+				ClientToken string `json:"clientToken"`
+				Code        int    `json:"code"`
+			}
+			if json.Unmarshal(msg.body, &reply) != nil || reply.ClientToken != token {
+				continue
+			}
+			if msg.kind == "shadow_update_rejected" {
+				logger.Warn("FUSION shadow wake rejected", "code", reply.Code)
+				return State{}, errors.New("FUSION shadow wake rejected")
+			}
+			cancelAck()
+			logger.Info("FUSION shadow wake acknowledged; rediscovering ports")
+			return f.confirmSleepingWake(ctx, logger)
+		}
+	}
+}
+
+func (f *Fusion) confirmSleepingWake(ctx context.Context, logger *slog.Logger) (State, error) {
+	wakeCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+	for wakeCtx.Err() == nil {
+		f.port, f.controlPort = "", ""
+		f.incompatiblePorts = false
+		s, err := f.Read(wakeCtx)
+		if f.incompatiblePorts || (f.port != "" && f.port != "Status") {
+			return State{}, errors.New("unsupported FUSION appliance ports after wake")
+		}
+		if err == nil && f.lastNCPRead && f.port == "Status" && f.controlPort == "Control" {
+			switch s.Status {
+			case "idle", "setting", "standby":
+				logger.Info("FUSION appliance ports restored after wake", "status", s.Status)
+				return s, nil
+			default:
+				return State{}, errors.New("FUSION appliance not in safe settings state after wake")
+			}
+		}
+		select {
+		case <-wakeCtx.Done():
+		case <-time.After(time.Second):
+		}
+	}
+	return State{}, fmt.Errorf("%w: sleeping appliance did not restore supported NCP ports", ErrCommandUnconfirmed)
 }
 
 // writeAndConfirm never resends a write. It returns the freshly correlated

@@ -30,17 +30,18 @@ type relayMessage struct {
 // Read, Command and Close are serialized by the device worker;
 // MQTT callbacks only enqueue bounded, private response messages.
 type Fusion struct {
-	cfg              config.Device
-	store            *config.Store
-	auth             *homeid.Client
-	client           paho.Client
-	expiry           time.Time
-	refresh, pending string
-	port             string
-	controlPort      string
-	lastNCPRead      bool
-	lastSend         time.Time
-	messages         chan relayMessage
+	cfg               config.Device
+	store             *config.Store
+	auth              *homeid.Client
+	client            paho.Client
+	expiry            time.Time
+	refresh, pending  string
+	port              string
+	controlPort       string
+	lastNCPRead       bool
+	incompatiblePorts bool
+	lastSend          time.Time
+	messages          chan relayMessage
 }
 
 func NewFusion(d config.Device, store *config.Store) (*Fusion, error) {
@@ -66,6 +67,7 @@ func (f *Fusion) disconnect() {
 	}
 	f.port, f.controlPort = "", ""
 	f.lastNCPRead = false
+	f.incompatiblePorts = false
 }
 
 func waitRelay(ctx context.Context, t paho.Token) error {
@@ -154,6 +156,7 @@ func (f *Fusion) connect(ctx context.Context) error {
 		f.shadow() + "/get/accepted":    "shadow",
 		f.shadow() + "/get/rejected":    "rejected",
 		f.shadow() + "/update/accepted": "shadow_event",
+		f.shadow() + "/update/rejected": "shadow_update_rejected",
 		f.ncp() + "/from_ncp":           "ncp",
 	}
 	for topic, kind := range topics {
@@ -322,14 +325,18 @@ func (f *Fusion) Read(ctx context.Context) (State, error) {
 	}
 	timer := time.NewTimer(8 * time.Second)
 	defer timer.Stop()
-	shadowOff := false
+	shadowOff, shadowKnown := false, false
+	var ncpFailure error
 	for {
 		select {
 		case <-ctx.Done():
 			return State{}, errors.New("FUSION read canceled")
 		case <-timer.C:
 			if shadowOff {
-				return State{Available: true, Status: "standby"}, nil
+				return f.shadowStandby(), nil
+			}
+			if ncpFailure != nil {
+				return State{}, ncpFailure
 			}
 			return State{}, errors.New("FUSION device did not report status; wake it at its control panel if asleep")
 		case msg := <-f.messages:
@@ -343,11 +350,18 @@ func (f *Fusion) Read(ctx context.Context) (State, error) {
 					} `json:"state"`
 				}
 				if json.Unmarshal(msg.body, &shadow) == nil && shadow.ClientToken == shadowCID && shadow.State.Reported.Power != nil {
+					shadowKnown = true
 					shadowOff = !*shadow.State.Reported.Power
+					if ncpFailure != nil {
+						if shadowOff {
+							return f.shadowStandby(), nil
+						}
+						return State{}, ncpFailure
+					}
 				}
 				continue
 			}
-			if msg.kind != "ncp" {
+			if msg.kind != "ncp" || ncpFailure != nil {
 				continue
 			}
 			var reply ncpReply
@@ -360,18 +374,27 @@ func (f *Fusion) Read(ctx context.Context) (State, error) {
 					f.port, f.controlPort = "", ""
 				}
 				if shadowOff {
-					return State{Available: true, Status: "standby"}, nil
+					return f.shadowStandby(), nil
 				}
-				return State{}, fmt.Errorf("FUSION device read rejected (NCP status %d)", *reply.Status)
+				ncpFailure = fmt.Errorf("FUSION device read rejected (NCP status %d)", *reply.Status)
+				if shadowKnown {
+					return State{}, ncpFailure
+				}
+				continue
 			}
 			if command == "getAllPorts" {
 				f.port = findStatusPort(reply.Data)
 				f.controlPort = findFusionControlPort(reply.Data)
+				f.incompatiblePorts = incompatibleFusionPorts(reply.Data)
 				if f.port == "" {
 					if shadowOff {
-						return State{Available: true, Status: "standby"}, nil
+						return f.shadowStandby(), nil
 					}
-					return State{}, errors.New("FUSION airfryer status port not advertised")
+					ncpFailure = errors.New("FUSION airfryer status port not advertised")
+					if shadowKnown {
+						return State{}, ncpFailure
+					}
+					continue
 				}
 				command = "getPort"
 				cid, err = f.send(ctx, command, f.port, nil)
@@ -396,4 +419,11 @@ func (f *Fusion) Read(ctx context.Context) (State, error) {
 			return s, e
 		}
 	}
+}
+
+// The reported shadow is useful for detecting sleep, but cannot authorize
+// a control-port write or be substituted for a confirmed NCP cooking state.
+func (f *Fusion) shadowStandby() State {
+	slog.Info("FUSION standby from reported cloud shadow; NCP state unavailable", "device", f.cfg.Key())
+	return State{Available: true, Status: "standby"}
 }

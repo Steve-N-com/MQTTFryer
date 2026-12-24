@@ -14,16 +14,22 @@ import (
 
 type fusionCommandFixture struct {
 	paho.Client
-	t                              *testing.T
-	f                              *Fusion
-	status                         string
-	temp, duration                 int
-	drawer                         *bool
-	writes                         []map[string]any
-	ack                            int
-	noAck, noChange, noPort, venus bool
-	unknownStandbyUnit             bool
-	unknownUnit                    bool
+	t                                                          *testing.T
+	f                                                          *Fusion
+	status                                                     string
+	temp, duration                                             int
+	drawer                                                     *bool
+	writes                                                     []map[string]any
+	ack                                                        int
+	noAck, noChange, noPort, venus                             bool
+	unknownStandbyUnit                                         bool
+	unknownUnit                                                bool
+	sleeping, shadowOff, rejectWake, missingWakeAck, noRestore bool
+	shadowAfterNCP                                             bool
+	silentNCP                                                  bool
+	shadowToken                                                string
+	wakeStatus                                                 string
+	wakes                                                      int
 }
 
 func (r *fusionCommandFixture) IsConnectionOpen() bool { return true }
@@ -33,6 +39,48 @@ func (r *fusionCommandFixture) Publish(topic string, qos byte, retain bool, payl
 		r.t.Fatal("unsafe publish flags")
 	}
 	if topic == "$aws/things/fixture-thing/shadow/get" {
+		var p struct {
+			ClientToken string `json:"clientToken"`
+		}
+		if err := json.Unmarshal(payload.([]byte), &p); err != nil {
+			r.t.Fatal(err)
+		}
+		r.shadowToken = p.ClientToken
+		if (r.sleeping || r.shadowOff) && !r.shadowAfterNCP {
+			r.reportShadowOff()
+		}
+		return doneToken{}
+	}
+	if topic == "$aws/things/fixture-thing/shadow/update" {
+		var p struct {
+			ClientToken string `json:"clientToken"`
+			State       struct {
+				Desired map[string]bool `json:"desired"`
+			} `json:"state"`
+		}
+		if err := json.Unmarshal(payload.([]byte), &p); err != nil || p.ClientToken == "" || !reflect.DeepEqual(p.State.Desired, map[string]bool{"powerOn": true}) {
+			r.t.Fatal("invalid wake payload")
+		}
+		r.wakes++
+		r.f.messages <- relayMessage{"shadow_event", []byte(`{"clientToken":"unrelated"}`)}
+		if !r.missingWakeAck {
+			kind := "shadow_event"
+			if r.rejectWake {
+				kind = "shadow_update_rejected"
+			}
+			response := map[string]any{"clientToken": p.ClientToken}
+			if r.rejectWake {
+				response["code"] = 403
+			}
+			body, _ := json.Marshal(response)
+			r.f.messages <- relayMessage{kind, body}
+		}
+		if !r.rejectWake && !r.noRestore {
+			r.sleeping, r.shadowOff, r.noPort = false, false, false
+			if r.wakeStatus != "" {
+				r.status = r.wakeStatus
+			}
+		}
 		return doneToken{}
 	}
 	if topic != "da_ctrl/fixture-thing/to_ncp" {
@@ -57,6 +105,16 @@ func (r *fusionCommandFixture) Publish(topic string, qos byte, retain bool, payl
 	}
 	switch p.CN {
 	case "getAllPorts":
+		if r.sleeping {
+			if r.silentNCP {
+				return doneToken{}
+			}
+			reply(p.CID, p.CN, "response", 8, nil)
+			if r.shadowAfterNCP {
+				r.reportShadowOff()
+			}
+			return doneToken{}
+		}
 		ports := []map[string]string{{"portName": "Status", "direction": "read"}}
 		if !r.noPort {
 			ports = append(ports, map[string]string{"portName": "Control", "direction": "write"})
@@ -103,6 +161,11 @@ func (r *fusionCommandFixture) Publish(topic string, qos byte, retain bool, payl
 		r.t.Fatal("unexpected NCP operation")
 	}
 	return doneToken{}
+}
+
+func (r *fusionCommandFixture) reportShadowOff() {
+	body, _ := json.Marshal(map[string]any{"clientToken": r.shadowToken, "state": map[string]any{"reported": map[string]bool{"powerOn": false}}})
+	r.f.messages <- relayMessage{"shadow", body}
 }
 
 func newCommandFixture(t *testing.T, status string) (*Fusion, *fusionCommandFixture) {
@@ -211,7 +274,7 @@ func TestFusionStandbySettings(t *testing.T) {
 			if err := f.Command(context.Background(), tc.name, tc.value); err != nil {
 				t.Fatal(err)
 			}
-			if len(r.writes) != 2 || !reflect.DeepEqual(r.writes[0], map[string]any{"status": "idle"}) || !reflect.DeepEqual(r.writes[1], tc.want) || r.status != "setting" {
+			if r.wakes != 1 || len(r.writes) != 2 || !reflect.DeepEqual(r.writes[0], map[string]any{"status": "idle"}) || !reflect.DeepEqual(r.writes[1], tc.want) || r.status != "setting" {
 				t.Fatalf("incorrect wake/settings sequence: %v", r.writes)
 			}
 		})
@@ -228,7 +291,7 @@ func TestFusionStandbyWakeFailure(t *testing.T) {
 		{"rejected", func(_ *Fusion, r *fusionCommandFixture) { r.ack = 1 }, 1, false},
 		{"missing ack", func(_ *Fusion, r *fusionCommandFixture) { r.noAck = true }, 1, true},
 		{"no idle state", func(_ *Fusion, r *fusionCommandFixture) { r.noChange = true }, 1, true},
-		{"no control port", func(_ *Fusion, r *fusionCommandFixture) { r.noPort = true }, 0, false},
+		{"no control port and wake rejected", func(_ *Fusion, r *fusionCommandFixture) { r.noPort = true; r.rejectWake = true }, 0, false},
 		{"unknown unit after wake", func(_ *Fusion, r *fusionCommandFixture) { r.unknownUnit = true }, 1, false},
 		{"disabled", func(f *Fusion, _ *fusionCommandFixture) { f.cfg.AllowCommands = false }, 0, false},
 	} {
@@ -255,9 +318,121 @@ func TestFusionStandbyInvalidCommandsDoNotWake(t *testing.T) {
 	} {
 		t.Run(tc.name+tc.value, func(t *testing.T) {
 			f, r := newCommandFixture(t, "standby")
-			if err := f.Command(context.Background(), tc.name, tc.value); err == nil || len(r.writes) != 0 {
+			if err := f.Command(context.Background(), tc.name, tc.value); err == nil || r.wakes != 0 || len(r.writes) != 0 {
 				t.Fatal("invalid command woke appliance")
 			}
 		})
+	}
+}
+
+func TestFusionSleepingSettings(t *testing.T) {
+	for _, tc := range []struct {
+		name, wakeStatus                        string
+		sleeping, noPort, shadowOff, lateShadow bool
+		wantWrites                              int
+	}{
+		{"parked NCP", "idle", true, false, false, false, 1},
+		{"late shadow reply", "idle", true, false, false, true, 1},
+		{"missing control", "standby", false, true, false, false, 2},
+		{"shadow off despite ports", "idle", false, false, true, false, 1},
+		{"standby with advertised ports", "idle", false, false, false, false, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, r := newCommandFixture(t, "standby")
+			f.cfg.AllowStartCommands = false
+			r.sleeping, r.noPort, r.shadowOff, r.shadowAfterNCP = tc.sleeping, tc.noPort, tc.shadowOff, tc.lateShadow
+			r.wakeStatus = tc.wakeStatus
+			if err := f.Command(context.Background(), "set_duration_seconds", "720"); err != nil {
+				t.Fatal(err)
+			}
+			if r.wakes != 1 || len(r.writes) != tc.wantWrites || r.duration != 720 || r.status != "setting" {
+				t.Fatalf("unexpected wake sequence: %d %v", r.wakes, r.writes)
+			}
+			for _, p := range r.writes {
+				if p["status"] == "cooking" {
+					t.Fatal("wake started heating")
+				}
+			}
+		})
+	}
+}
+
+func TestFusionSleepingWakeFails(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		change    func(*fusionCommandFixture)
+		uncertain bool
+	}{
+		{"rejected", func(r *fusionCommandFixture) { r.rejectWake = true }, false},
+		{"missing correlated ack", func(r *fusionCommandFixture) { r.missingWakeAck = true }, true},
+		{"ports not restored", func(r *fusionCommandFixture) { r.noRestore = true }, true},
+		{"unexpected active state", func(r *fusionCommandFixture) { r.wakeStatus = "cooking" }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, r := newCommandFixture(t, "standby")
+			r.sleeping = true
+			tc.change(r)
+			ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+			defer cancel()
+			err := f.Command(ctx, "set_duration_seconds", "720")
+			if err == nil || errors.Is(err, ErrCommandUnconfirmed) != tc.uncertain || r.wakes != 1 || len(r.writes) != 0 {
+				t.Fatalf("unexpected result: %v, wakes %d, writes %v", err, r.wakes, r.writes)
+			}
+		})
+	}
+}
+
+func TestFusionSleepingNoUnrequestedWake(t *testing.T) {
+	for _, tc := range []struct {
+		name, value string
+		disabled    bool
+	}{
+		{"set_duration_seconds", "61", false},
+		{"set_temperature", "393", false},
+		{"start", "", false},
+		{"resume", "", false},
+		{"stop", "", false},
+		{"pause", "", false},
+		{"set_duration_seconds", "720", true},
+	} {
+		t.Run(tc.name+tc.value, func(t *testing.T) {
+			f, r := newCommandFixture(t, "standby")
+			r.sleeping = true
+			f.cfg.AllowCommands = !tc.disabled
+			if err := f.Command(context.Background(), tc.name, tc.value); err == nil || r.wakes != 0 || len(r.writes) != 0 {
+				t.Fatal("unexpected wake or write")
+			}
+		})
+	}
+}
+
+func TestFusionSleepingPollNeverWakes(t *testing.T) {
+	f, r := newCommandFixture(t, "standby")
+	r.sleeping = true
+	s, err := f.Read(context.Background())
+	if err != nil || !s.Available || s.Status != "standby" || f.lastNCPRead || r.wakes != 0 || len(r.writes) != 0 {
+		t.Fatal("poll must be read only")
+	}
+}
+
+func TestFusionIncompatiblePortsNeverWake(t *testing.T) {
+	f, r := newCommandFixture(t, "standby")
+	r.venus = true
+	if err := f.Command(context.Background(), "set_duration_seconds", "720"); err == nil || r.wakes != 0 || len(r.writes) != 0 {
+		t.Fatal("unsupported appliance woke")
+	}
+}
+
+func TestFusionSleepingSilentNCP(t *testing.T) {
+	f, r := newCommandFixture(t, "standby")
+	r.sleeping, r.silentNCP = true, true
+	r.wakeStatus = "idle"
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err := f.Command(ctx, "set_temperature", "190"); err != nil {
+		t.Fatal(err)
+	}
+	if r.wakes != 1 || len(r.writes) != 1 || r.temp != 190 || r.status != "setting" {
+		t.Fatal("sleep wake did not restore operations")
 	}
 }
