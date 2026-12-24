@@ -351,10 +351,12 @@ func (s *Spectre) Command(ctx context.Context, name, value string) (err error) {
 	logger.Info("device command sending", "settings", string(body))
 	reply, e := s.request(ctx, http.MethodPut, body)
 	if e != nil {
-		return e
+		// Once a PUT has been attempted, its failure does not establish
+		// that the device rejected it. Never replay a possibly applied write.
+		return fmt.Errorf("%w: %v", ErrCommandUnconfirmed, e)
 	}
 	if !json.Valid(reply) {
-		return errors.New("invalid command acknowledgement")
+		return fmt.Errorf("%w: invalid command acknowledgement", ErrCommandUnconfirmed)
 	}
 	return nil
 }

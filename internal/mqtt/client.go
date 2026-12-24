@@ -3,7 +3,6 @@ package mqtt
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -59,6 +58,8 @@ func (m *Monitor) set(key string, v DeviceStatus) {
 
 type command struct {
 	name, value string
+	steps       []commandStep
+	batch       bool
 	ctx         context.Context
 	received    time.Time
 }
@@ -109,6 +110,10 @@ func Run(ctx context.Context, c config.Config, monitor *Monitor, store *config.S
 	for _, d := range c.Devices {
 		workers = append(workers, &worker{d.Defaults(), make(chan struct{}, 1), make(chan command, 1)})
 	}
+	byDevice := make(map[string]*worker, len(workers))
+	for _, w := range workers {
+		byDevice[w.cfg.Key()] = w
+	}
 	prefix := strings.Trim(c.MQTT.TopicPrefix, "/")
 	scheme := "tcp"
 	if c.MQTT.TLS {
@@ -124,6 +129,10 @@ func Run(ctx context.Context, c config.Config, monitor *Monitor, store *config.S
 				slog.Info("MQTT subscribed", "device", device, "command", command)
 			}
 		}
+		t := client.Subscribe(prefix+"/command", c.MQTT.QoS, func(_ paho.Client, m paho.Message) {
+			queueCommandBatch(connCtx, m.Payload(), m.Retained(), m.Duplicate(), byDevice)
+		})
+		go watchSubscription(t, "bridge", "command")
 		for _, w := range workers {
 			w := w
 			base := prefix + "/" + w.cfg.Key()
@@ -293,19 +302,19 @@ func (w *worker) run(ctx context.Context, m *Monitor, publish func(string, strin
 			if ctx.Err() != nil {
 				return
 			}
-			if !cmd.fresh() {
-				logger.Warn("MQTT command expired or connection lost", "command", cmd.name)
-				publish(base+"command_result", cmd.name+": rejected", false)
-				continue
-			}
-			e := adapter.Command(cmd.ctx, cmd.name, cmd.value)
-			result := "accepted"
-			if errors.Is(e, airfryer.ErrCommandUnconfirmed) {
-				result = "unconfirmed"
-			} else if e != nil {
-				result = "rejected"
-			}
-			publish(base+"command_result", cmd.name+": "+result, false)
+			executeCommand(cmd, w.cfg, func(commandCtx context.Context, name, value string) error {
+				if name != "refresh" {
+					return adapter.Command(commandCtx, name, value)
+				}
+				state, err := adapter.Read(commandCtx)
+				if err == nil {
+					publishState(base, state, publish)
+					m.set(w.cfg.Key(), DeviceStatus{State: state, Updated: time.Now()})
+				}
+				return err
+			}, func(name, result string) {
+				publish(base+"command_result", name+": "+result, false)
+			}, batchRetryDelay)
 		}
 	}
 }

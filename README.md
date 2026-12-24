@@ -94,9 +94,31 @@ devices:
     # Keep the existing location, name and private HomeID configuration.
 ```
 
-Set `allow_start_commands: true` only if you deliberately want remote heating; non-start commands must also be enabled. Start requires the appliance to already be in setting state; resume requires pause. Both require a fresh confirmed closed drawer and valid reported temperature, unit and duration; resume also requires valid remaining time. Start/resume never wake the appliance. No keep-warm or cooking-settings-plus-start sequence is implemented. Both flags are editable in the web interface and cleared on HomeID reprovisioning. Only use remote heating while present and supervising the appliance. Restrict command topics to trusted MQTT clients with broker authentication and ACLs; use verified TLS. Never rely on this integration for safety or emergency stop.
+Set `allow_start_commands: true` only if you deliberately want remote heating; non-start commands must also be enabled. Start requires the appliance to already be in setting state; resume requires pause. Both require a fresh confirmed closed drawer and valid reported temperature, unit and duration; resume also requires valid remaining time. Start/resume never wake the appliance. No keep-warm command is implemented. An ordered settings-plus-start batch can be explicitly requested through the shared command topic below. Both flags are editable in the web interface and cleared on HomeID reprovisioning. Only use remote heating while present and supervising the appliance. Restrict command topics to trusted MQTT clients with broker authentication and ACLs; use verified TLS. Never rely on this integration for safety or emergency stop.
 
-FUSION writes require a correlated NCP acknowledgement with status 0 and a subsequent fresh NCP status read confirming the requested state/value. `unconfirmed` means a write may have taken effect but acknowledgement or state confirmation was missing. Check the physical appliance; do not blindly resend. SPECTRE `accepted` indicates a valid HTTP acknowledgement only. No application-level write retries; broker replays marked retained or duplicate are ignored, and queued commands expire after 10 seconds or broker disconnect. Never publish retained commands (MQTT 3 brokers may forward live retained publishes without the retained flag).
+FUSION writes require a correlated NCP acknowledgement with status 0 and a subsequent fresh NCP status read confirming the requested state/value. `unconfirmed` means a write may have taken effect but acknowledgement or state confirmation was missing. Check the physical appliance; do not blindly resend. SPECTRE `accepted` indicates a valid HTTP acknowledgement only. Individual command topics do not retry. Ordered batches retry eligible errors as described below. An uncertain write is never automatically replayed. Broker replays marked retained or duplicate are ignored, and queued commands expire after 10 seconds or broker disconnect. Never publish retained commands (MQTT 3 brokers may forward live retained publishes without the retained flag).
+
+### Ordered device command batches
+
+Publish a non-retained JSON object to `<topic_prefix>/command` (default `airfryer/command`):
+
+```json
+{
+  "location": {
+    "name": {
+      "set_temperature": "200",
+      "set_duration_seconds": "480",
+      "start": ""
+    }
+  }
+}
+```
+
+Replace the location and name with the configured device identifiers. Command values are strings, including empty strings for start/resume/pause/stop/refresh. Commands within each device object run in **the order transmitted in the JSON**, not alphabetical order. Do not construct this payload with a serializer that sorts keys. Duplicate members, invalid structure, trailing JSON and oversized batches (64 KiB, 64 devices or 16 commands per device) are rejected before anything is queued.
+
+Each device has its own serialized worker and bounded queue; another device's failure does not stop it. A device batch must begin within 10 seconds of receipt and has a five-minute execution limit; it stops on broker disconnect, shutdown or timeout. When a command fails without an uncertain write outcome, it is retried up to five times (six total attempts, one second between attempts). Unsupported/disabled commands, invalid command payloads and unconfirmed writes are not retried. After a final error, the remaining commands for that device are skipped. Already successful commands are not repeated. The usual per-device `command_result` topic reports each executed command's final result. `refresh` requests an immediate read and publishes updated state.
+
+All existing device command permissions and heating interlocks still apply. For the example, both flags must be enabled and the initial settings changes must succeed before start can be attempted. Do not leave a heating command queued unattended. Restrict publish access to the shared command topic to trusted MQTT clients as well as individual command topics.
 
 The bridge publishes `<topic_prefix>/bridge/available` using an MQTT last will. Device availability goes offline on connection or authentication failure. If the bridge crashes, device retained values may remain until it restarts; consult bridge availability. Use unique MQTT client IDs for separately deployed bridge instances. Set `mqtt.retry_seconds` (default 30; 1–86400 seconds) to control the delay between failed connection attempts and after a lost connection. MQTTFryer retries indefinitely, logs an initial attempt, changes in safe failure category and successful recovery, and displays the last connection error in the status UI while disconnected. Idle/cooking/retry polling is configurable in seconds per device.
 

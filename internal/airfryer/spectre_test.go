@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -176,5 +177,27 @@ func TestSettingCommands(t *testing.T) {
 	}
 	if len(writes) != 2 {
 		t.Fatal("unexpected write")
+	}
+}
+
+func TestLocalWriteFailureIsUnconfirmed(t *testing.T) {
+	svr := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		fmt.Fprint(w, `{"status":"idle","temp_unit":false}`)
+	}))
+	defer svr.Close()
+	d := fixtureConfig(t, svr)
+	d.AllowCommands = true
+	d.EncryptionKey = ""
+	a, err := NewSpectre(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	if err := a.Command(context.Background(), "set_temperature", "180"); !errors.Is(err, ErrCommandUnconfirmed) {
+		t.Fatalf("possibly applied PUT must not be replayed: %v", err)
 	}
 }
