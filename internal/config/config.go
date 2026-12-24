@@ -20,14 +20,15 @@ import (
 )
 
 type MQTT struct {
-	Host        string `yaml:"host" json:"host"`
-	Port        int    `yaml:"port" json:"port"`
-	Username    string `yaml:"username" json:"username"`
-	Password    string `yaml:"password" json:"-"`
-	TopicPrefix string `yaml:"topic_prefix" json:"topic_prefix"`
-	ClientID    string `yaml:"client_id" json:"client_id"`
-	QoS         byte   `yaml:"qos" json:"qos"`
-	TLS         bool   `yaml:"tls" json:"tls"`
+	Host         string `yaml:"host" json:"host"`
+	Port         int    `yaml:"port" json:"port"`
+	Username     string `yaml:"username" json:"username"`
+	Password     string `yaml:"password" json:"-"`
+	TopicPrefix  string `yaml:"topic_prefix" json:"topic_prefix"`
+	ClientID     string `yaml:"client_id" json:"client_id"`
+	QoS          byte   `yaml:"qos" json:"qos"`
+	TLS          bool   `yaml:"tls" json:"tls"`
+	RetrySeconds int    `yaml:"retry_seconds" json:"retry_seconds"`
 }
 type Web struct {
 	Listen       string `yaml:"listen" json:"listen"`
@@ -63,7 +64,16 @@ type Config struct {
 }
 
 func Default() Config {
-	return Config{MQTT: MQTT{Host: "localhost", Port: 1883, TopicPrefix: "airfryer", ClientID: "mqttfryer", QoS: 1}, Web: Web{Listen: "127.0.0.1:8080", Username: "admin"}, Devices: []Device{}}
+	return Config{MQTT: MQTT{Host: "localhost", Port: 1883, TopicPrefix: "airfryer", ClientID: "mqttfryer", QoS: 1, RetrySeconds: 30}, Web: Web{Listen: "127.0.0.1:8080", Username: "admin"}, Devices: []Device{}}
+}
+
+// RetryIntervalSeconds treats a missing or zero value as the default for
+// compatibility with older configuration files and API clients.
+func (m MQTT) RetryIntervalSeconds() int {
+	if m.RetrySeconds == 0 {
+		return 30
+	}
+	return m.RetrySeconds
 }
 func (d Device) Key() string { return d.Location + "/" + d.Name }
 func (d Device) Defaults() Device {
@@ -100,6 +110,9 @@ func (d Device) Defaults() Device {
 func (c Config) Validate() error {
 	if c.MQTT.Host == "" || c.MQTT.Port < 1 || c.MQTT.Port > 65535 || c.MQTT.QoS > 2 {
 		return errors.New("invalid MQTT settings")
+	}
+	if seconds := c.MQTT.RetryIntervalSeconds(); seconds < 1 || seconds > 86400 {
+		return errors.New("MQTT retry interval must be 1–86400 seconds")
 	}
 	if c.MQTT.TopicPrefix == "" || strings.ContainsAny(c.MQTT.TopicPrefix, "+#") {
 		return errors.New("invalid MQTT topic prefix")
@@ -221,6 +234,7 @@ func Open(dir string) (*Store, error) {
 	if err = c.Validate(); err != nil {
 		return nil, err
 	}
+	c.MQTT.RetrySeconds = c.MQTT.RetryIntervalSeconds()
 	s.cfg = c
 	s.writable = probeWritable(dir)
 	return s, nil
@@ -359,6 +373,9 @@ func (s *Store) updateSecrets(c Config, secrets Secrets) (err error) {
 	}
 	// API updates must never overwrite stored secrets with redacted JSON fields.
 	c.MQTT.Password = s.cfg.MQTT.Password
+	if c.MQTT.RetrySeconds == 0 {
+		c.MQTT.RetrySeconds = s.cfg.MQTT.RetryIntervalSeconds()
+	}
 	c.Web.PasswordHash = s.cfg.Web.PasswordHash
 	if secrets.MQTTPassword != nil {
 		c.MQTT.Password = *secrets.MQTTPassword

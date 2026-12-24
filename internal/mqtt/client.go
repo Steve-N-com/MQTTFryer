@@ -2,12 +2,10 @@ package mqtt
 
 import (
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net"
-	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,6 +18,7 @@ import (
 
 type Snapshot struct {
 	MQTTConnected bool                    `json:"mqtt_connected"`
+	MQTTError     string                  `json:"mqtt_error,omitempty"`
 	Devices       map[string]DeviceStatus `json:"devices"`
 }
 type DeviceStatus struct {
@@ -35,7 +34,7 @@ type Monitor struct {
 func (m *Monitor) Get() Snapshot {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	s := Snapshot{MQTTConnected: m.snapshot.MQTTConnected, Devices: map[string]DeviceStatus{}}
+	s := Snapshot{MQTTConnected: m.snapshot.MQTTConnected, MQTTError: m.snapshot.MQTTError, Devices: map[string]DeviceStatus{}}
 	for k, v := range m.snapshot.Devices {
 		s.Devices[k] = v
 	}
@@ -46,7 +45,11 @@ func (m *Monitor) Reset() {
 	defer m.mu.Unlock()
 	m.snapshot = Snapshot{Devices: map[string]DeviceStatus{}}
 }
-func (m *Monitor) connected(v bool) { m.mu.Lock(); defer m.mu.Unlock(); m.snapshot.MQTTConnected = v }
+func (m *Monitor) brokerStatus(connected bool, reason string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.snapshot.MQTTConnected, m.snapshot.MQTTError = connected, reason
+}
 func (m *Monitor) set(key string, v DeviceStatus) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -68,7 +71,7 @@ func signal(c chan struct{}) {
 }
 func Run(ctx context.Context, c config.Config, monitor *Monitor, store *config.Store) {
 	monitor.Reset()
-	slog.Info("MQTT worker starting", "broker", c.MQTT.Host, "port", c.MQTT.Port, "tls", c.MQTT.TLS, "qos", c.MQTT.QoS, "devices", len(c.Devices))
+	slog.Info("MQTT worker starting", "tls", c.MQTT.TLS, "qos", c.MQTT.QoS, "devices", len(c.Devices), "retry_seconds", c.MQTT.RetryIntervalSeconds())
 	workers := make([]*worker, 0, len(c.Devices))
 	for _, d := range c.Devices {
 		workers = append(workers, &worker{d.Defaults(), make(chan struct{}, 1), make(chan command, 1)})
@@ -78,24 +81,8 @@ func Run(ctx context.Context, c config.Config, monitor *Monitor, store *config.S
 	if c.MQTT.TLS {
 		scheme = "ssl"
 	}
-	opts := paho.NewClientOptions().AddBroker(scheme+"://"+net.JoinHostPort(strings.Trim(c.MQTT.Host, "[]"), fmt.Sprint(c.MQTT.Port))).SetClientID(c.MQTT.ClientID).SetUsername(c.MQTT.Username).SetPassword(c.MQTT.Password).SetAutoReconnect(true).SetConnectRetry(true).SetConnectRetryInterval(5*time.Second).SetConnectTimeout(5*time.Second).SetCleanSession(true).SetOrderMatters(false).SetWill(prefix+"/bridge/available", "offline", c.MQTT.QoS, true)
-	opts.SetConnectionLostHandler(func(_ paho.Client, _ error) {
-		if ctx.Err() == nil {
-			monitor.connected(false)
-			slog.Warn("MQTT connection lost; reconnecting")
-		}
-	})
-	opts.SetConnectionAttemptHandler(func(_ *url.URL, tlsCfg *tls.Config) *tls.Config {
-		slog.Info("MQTT broker connection attempt")
-		return tlsCfg
-	})
-	opts.SetReconnectingHandler(func(_ paho.Client, _ *paho.ClientOptions) { slog.Info("MQTT reconnect attempt") })
-	opts.SetOnConnectHandler(func(client paho.Client) {
-		if ctx.Err() != nil {
-			return
-		}
-		monitor.connected(true)
-		slog.Info("MQTT connected")
+	opts := paho.NewClientOptions().AddBroker(scheme+"://"+net.JoinHostPort(strings.Trim(c.MQTT.Host, "[]"), fmt.Sprint(c.MQTT.Port))).SetClientID(c.MQTT.ClientID).SetUsername(c.MQTT.Username).SetPassword(c.MQTT.Password).SetAutoReconnect(false).SetConnectRetry(false).SetConnectTimeout(5*time.Second).SetDialer(&net.Dialer{Timeout: 5 * time.Second}).SetCleanSession(true).SetOrderMatters(false).SetWill(prefix+"/bridge/available", "offline", c.MQTT.QoS, true)
+	onConnected := func(client paho.Client) {
 		client.Publish(prefix+"/bridge/available", c.MQTT.QoS, true, "online")
 		watchSubscription := func(t paho.Token, device, command string) {
 			if !t.WaitTimeout(2*time.Second) || t.Error() != nil {
@@ -136,13 +123,20 @@ func Run(ctx context.Context, c config.Config, monitor *Monitor, store *config.S
 			}
 			signal(w.refresh)
 		}
-	})
-	client := paho.NewClient(opts)
-	slog.Info("MQTT connecting")
-	client.Connect()
+	}
+	var activeMu sync.RWMutex
+	var active paho.Client
+	setActive := func(client paho.Client) {
+		activeMu.Lock()
+		defer activeMu.Unlock()
+		active = client
+	}
 	var wg sync.WaitGroup
 	publish := func(topic, payload string, retain bool) {
-		if !client.IsConnectionOpen() {
+		activeMu.RLock()
+		client := active
+		activeMu.RUnlock()
+		if client == nil || !client.IsConnectionOpen() {
 			return
 		}
 		t := client.Publish(prefix+"/"+topic, c.MQTT.QoS, retain, payload)
@@ -150,6 +144,21 @@ func Run(ctx context.Context, c config.Config, monitor *Monitor, store *config.S
 			slog.Warn("MQTT publish failed or timed out", "topic", topic)
 		}
 	}
+	workersDone := make(chan struct{})
+	brokerDone := make(chan struct{})
+	go func() {
+		defer close(brokerDone)
+		runBroker(ctx, opts, time.Duration(c.MQTT.RetryIntervalSeconds())*time.Second, monitor, func(client paho.Client) {
+			setActive(client)
+			onConnected(client)
+		}, func() { setActive(nil) }, func() {
+			<-workersDone
+			for _, w := range workers {
+				publish(w.cfg.Key()+"/available", "offline", true)
+			}
+			publish("bridge/available", "offline", true)
+		})
+	}()
 	for _, w := range workers {
 		wg.Add(1)
 		go func(w *worker) { defer wg.Done(); w.run(ctx, monitor, publish, store) }(w)
@@ -157,13 +166,8 @@ func Run(ctx context.Context, c config.Config, monitor *Monitor, store *config.S
 	<-ctx.Done()
 	slog.Info("MQTT worker stopping")
 	wg.Wait()
-	for _, w := range workers {
-		publish(w.cfg.Key()+"/available", "offline", true)
-	}
-	publish("bridge/available", "offline", true)
-	client.Disconnect(300)
-	monitor.connected(false)
-	slog.Info("MQTT disconnected")
+	close(workersDone)
+	<-brokerDone
 }
 
 func (w *worker) run(ctx context.Context, m *Monitor, publish func(string, string, bool), store *config.Store) {

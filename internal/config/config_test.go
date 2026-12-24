@@ -202,3 +202,29 @@ func TestCloudProvisionAndRotation(t *testing.T) {
 	}
 
 }
+
+func TestMQTTRetryInterval(t *testing.T) {
+	c := Default()
+	if c.MQTT.RetryIntervalSeconds() != 30 {
+		t.Fatal("wrong default")
+	}
+	c.MQTT.RetrySeconds = 0
+	if c.MQTT.RetryIntervalSeconds() != 30 || c.Validate() != nil {
+		t.Fatal("missing setting must retain default")
+	}
+	c.MQTT.RetrySeconds = -1
+	if c.Validate() == nil {
+		t.Fatal("negative interval accepted")
+	}
+	c.MQTT.RetrySeconds = 42
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.Update(c); err != nil {
+		t.Fatal(err)
+	}
+	if s.Get().MQTT.RetrySeconds != 42 {
+		t.Fatal("retry interval not persisted")
+	}
+}
