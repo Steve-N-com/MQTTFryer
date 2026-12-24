@@ -22,6 +22,8 @@ type fusionCommandFixture struct {
 	writes                         []map[string]any
 	ack                            int
 	noAck, noChange, noPort, venus bool
+	unknownStandbyUnit             bool
+	unknownUnit                    bool
 }
 
 func (r *fusionCommandFixture) IsConnectionOpen() bool { return true }
@@ -68,6 +70,9 @@ func (r *fusionCommandFixture) Publish(topic string, qos byte, retain bool, payl
 			r.t.Fatal("unexpected status port")
 		}
 		props := map[string]any{"status": r.status, "temp": r.temp, "time": r.duration, "cur_time": 300, "temp_unit": false}
+		if r.unknownUnit || (r.unknownStandbyUnit && r.status == "standby") {
+			delete(props, "temp_unit")
+		}
 		if r.drawer != nil {
 			props["drw_opn"] = *r.drawer
 		}
@@ -186,6 +191,72 @@ func TestFusionCommandAcknowledgement(t *testing.T) {
 			err := f.Command(ctx, "start", "")
 			if err == nil || errors.Is(err, ErrCommandUnconfirmed) != tc.uncertain || len(r.writes) != 1 {
 				t.Fatalf("incorrect outcome %v, writes %d", err, len(r.writes))
+			}
+		})
+	}
+}
+
+func TestFusionStandbySettings(t *testing.T) {
+	for _, tc := range []struct {
+		name, value string
+		want        map[string]any
+	}{
+		{"set_duration_seconds", "720", map[string]any{"status": "setting", "time": float64(720), "temp_unit": false}},
+		{"set_temperature", "190", map[string]any{"status": "setting", "temp": float64(190), "temp_unit": false}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, r := newCommandFixture(t, "standby")
+			f.cfg.AllowStartCommands = false // wake does not require remote heating opt-in
+			r.unknownStandbyUnit = true
+			if err := f.Command(context.Background(), tc.name, tc.value); err != nil {
+				t.Fatal(err)
+			}
+			if len(r.writes) != 2 || !reflect.DeepEqual(r.writes[0], map[string]any{"status": "idle"}) || !reflect.DeepEqual(r.writes[1], tc.want) || r.status != "setting" {
+				t.Fatalf("incorrect wake/settings sequence: %v", r.writes)
+			}
+		})
+	}
+}
+
+func TestFusionStandbyWakeFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		change    func(*Fusion, *fusionCommandFixture)
+		writes    int
+		uncertain bool
+	}{
+		{"rejected", func(_ *Fusion, r *fusionCommandFixture) { r.ack = 1 }, 1, false},
+		{"missing ack", func(_ *Fusion, r *fusionCommandFixture) { r.noAck = true }, 1, true},
+		{"no idle state", func(_ *Fusion, r *fusionCommandFixture) { r.noChange = true }, 1, true},
+		{"no control port", func(_ *Fusion, r *fusionCommandFixture) { r.noPort = true }, 0, false},
+		{"unknown unit after wake", func(_ *Fusion, r *fusionCommandFixture) { r.unknownUnit = true }, 1, false},
+		{"disabled", func(f *Fusion, _ *fusionCommandFixture) { f.cfg.AllowCommands = false }, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, r := newCommandFixture(t, "standby")
+			tc.change(f, r)
+			ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+			defer cancel()
+			err := f.Command(ctx, "set_duration_seconds", "720")
+			if err == nil || errors.Is(err, ErrCommandUnconfirmed) != tc.uncertain || len(r.writes) != tc.writes {
+				t.Fatalf("incorrect outcome %v; writes %v", err, r.writes)
+			}
+			if len(r.writes) > 0 && !reflect.DeepEqual(r.writes[0], map[string]any{"status": "idle"}) {
+				t.Fatal("unexpected write")
+			}
+		})
+	}
+}
+
+func TestFusionStandbyInvalidCommandsDoNotWake(t *testing.T) {
+	for _, tc := range []struct{ name, value string }{
+		{"set_duration_seconds", "61"}, {"set_duration_seconds", "abc"}, {"set_temperature", "201"},
+		{"start", ""}, {"resume", ""}, {"pause", ""}, {"stop", ""},
+	} {
+		t.Run(tc.name+tc.value, func(t *testing.T) {
+			f, r := newCommandFixture(t, "standby")
+			if err := f.Command(context.Background(), tc.name, tc.value); err == nil || len(r.writes) != 0 {
+				t.Fatal("invalid command woke appliance")
 			}
 		})
 	}

@@ -51,6 +51,31 @@ func validFusionTemperature(n int, unit *bool) bool {
 
 func validFusionDuration(n int) bool { return n >= 60 && n <= 3600 && n%60 == 0 }
 
+// Validate the numerical request before waking an appliance. A standby
+// response need not contain the temperature unit; revalidate with the fresh
+// unit after the wake. Unknown units never permit an actual settings write.
+func validateFusionSetting(name, value string, unit *bool) (int, error) {
+	n, err := strconv.Atoi(strings.TrimSpace(value))
+	if err != nil {
+		return 0, errors.New("setting must be an integer")
+	}
+	switch name {
+	case "set_temperature":
+		// If standby omitted the unit, reject values outside both ranges
+		// before waking. The final validation always uses the reported unit.
+		if (unit != nil && !validFusionTemperature(n, unit)) || (unit == nil && (n < 40 || n > 392)) {
+			return 0, errors.New("temperature outside conservative supported range")
+		}
+	case "set_duration_seconds":
+		if !validFusionDuration(n) {
+			return 0, errors.New("duration must be 60–3600 seconds in whole minutes")
+		}
+	default:
+		return 0, ErrUnsupported
+	}
+	return n, nil
+}
+
 // Only recognized commands and validated values can reach an NCP write.
 func fusionCommandProperties(name, value string, s State) (map[string]any, error) {
 	if !s.Available {
@@ -96,20 +121,14 @@ func fusionCommandProperties(name, value string, s State) (map[string]any, error
 		if s.Fahrenheit == nil {
 			return nil, errors.New("unknown appliance temperature unit")
 		}
-		n, err := strconv.Atoi(strings.TrimSpace(value))
+		n, err := validateFusionSetting(name, value, s.Fahrenheit)
 		if err != nil {
-			return nil, errors.New("setting must be an integer")
+			return nil, err
 		}
 		p["status"], p["temp_unit"] = "setting", *s.Fahrenheit
 		if name == "set_temperature" {
-			if !validFusionTemperature(n, s.Fahrenheit) {
-				return nil, errors.New("temperature outside conservative supported range")
-			}
 			p["temp"] = n
 		} else {
-			if !validFusionDuration(n) {
-				return nil, errors.New("duration must be 60–3600 seconds in whole minutes")
-			}
 			p["time"] = n
 		}
 	default:
@@ -163,7 +182,12 @@ func (f *Fusion) Command(ctx context.Context, name, value string) (err error) {
 	if !strings.HasPrefix(strings.ToUpper(f.cfg.Model), "HD928") {
 		return errors.New("FUSION commands require a configured HD928x model")
 	}
-	ctx, cancel := context.WithTimeout(ctx, 40*time.Second)
+	setting := name == "set_temperature" || name == "set_duration_seconds"
+	timeout := 40 * time.Second
+	if setting {
+		timeout = 60 * time.Second // allow wake and settings acknowledgement/confirmation
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	f.port, f.controlPort = "", ""
 	s, err := f.Read(ctx)
@@ -173,29 +197,60 @@ func (f *Fusion) Command(ctx context.Context, name, value string) (err error) {
 	if !f.lastNCPRead || f.port != "Status" || f.controlPort != "Control" {
 		return errors.New("supported FUSION control port or fresh state unavailable")
 	}
+	// Only a requested settings change can wake an appliance from a fresh,
+	// correlated standby status. Require a real advertised Control port and
+	// positive wake acknowledgement plus a fresh idle status before settings.
+	// No shadow writes, automatic heating or automatic retries.
+	if setting && s.Status == "standby" {
+		if _, err := validateFusionSetting(name, value, s.Fahrenheit); err != nil {
+			return err
+		}
+		logger.Info("FUSION waking standby appliance for settings")
+		wake := map[string]any{"status": "idle"}
+		s, err = f.writeAndConfirm(ctx, logger.With("phase", "wake"), wake, wake)
+		if err != nil {
+			return err
+		}
+		logger.Info("FUSION appliance wake acknowledged and idle confirmed")
+	}
 	props, err := fusionCommandProperties(name, value, s)
 	if err != nil {
 		return err
 	}
+	expected := props
+	if name == "start" || name == "resume" {
+		// Confirmation must include the same cooking settings validated before the write.
+		expected = map[string]any{"status": "cooking", "temp": *s.Temperature, "time": *s.DurationSeconds, "temp_unit": *s.Fahrenheit}
+	}
+	_, err = f.writeAndConfirm(ctx, logger.With("phase", "command"), props, expected)
+	return err
+}
+
+// writeAndConfirm never resends a write. It returns the freshly correlated
+// state only after the NCP acknowledgement and confirmation both succeed.
+func (f *Fusion) writeAndConfirm(ctx context.Context, logger *slog.Logger, props, expected map[string]any) (State, error) {
 	if ctx.Err() != nil {
-		return errors.New("FUSION command canceled before write")
+		return State{}, errors.New("FUSION command canceled before write")
+	}
+	if !f.lastNCPRead || f.port != "Status" || f.controlPort != "Control" {
+		return State{}, errors.New("supported FUSION control port or fresh state unavailable")
 	}
 	cid, err := f.send(ctx, "setPort", f.controlPort, props)
 	if err != nil {
-		return fmt.Errorf("%w: write delivery not confirmed", ErrCommandUnconfirmed)
+		return State{}, fmt.Errorf("%w: write delivery not confirmed", ErrCommandUnconfirmed)
 	}
 	ackCtx, stopAck := context.WithTimeout(ctx, 8*time.Second)
 	defer stopAck()
 	for {
 		select {
 		case <-ackCtx.Done():
-			return fmt.Errorf("%w: NCP acknowledgement missing", ErrCommandUnconfirmed)
+			return State{}, fmt.Errorf("%w: NCP acknowledgement missing", ErrCommandUnconfirmed)
 		case msg := <-f.messages:
 			var r ncpReply
 			if msg.kind != "ncp" || json.Unmarshal(msg.body, &r) != nil || r.CID != cid || r.Command != "setPort" || r.Type == "event" || r.Status == nil {
 				continue
 			}
-			// A reply can omit data/portName. If it does name a port, it must match.
+			// A reply can omit data/portName. If it names a port, it must match.
 			var data struct {
 				Port string `json:"portName"`
 			}
@@ -204,29 +259,22 @@ func (f *Fusion) Command(ctx context.Context, name, value string) (err error) {
 			}
 			logger.Info("FUSION NCP write acknowledgement", "status", *r.Status)
 			if *r.Status != 0 {
-				return fmt.Errorf("FUSION write rejected (NCP status %d)", *r.Status)
+				return State{}, fmt.Errorf("FUSION write rejected (NCP status %d)", *r.Status)
 			}
 			stopAck()
-			expected := props
-			if name == "start" || name == "resume" {
-				// Confirmation must include the same cooking settings that
-				// were validated before the heating command was sent.
-				expected = map[string]any{"status": "cooking", "temp": *s.Temperature, "time": *s.DurationSeconds, "temp_unit": *s.Fahrenheit}
-			}
-			// Never resend a write, even on timeout or a busy response.
 			confirmCtx, cancelConfirm := context.WithTimeout(ctx, 15*time.Second)
 			defer cancelConfirm()
 			for confirmCtx.Err() == nil {
 				state, readErr := f.Read(confirmCtx)
 				if readErr == nil && f.lastNCPRead && fusionStateConfirms(state, expected) {
-					return nil
+					return state, nil
 				}
 				select {
 				case <-confirmCtx.Done():
 				case <-time.After(2 * time.Second):
 				}
 			}
-			return fmt.Errorf("%w: acknowledged but requested state not observed", ErrCommandUnconfirmed)
+			return State{}, fmt.Errorf("%w: acknowledged but requested state not observed", ErrCommandUnconfirmed)
 		}
 	}
 }
