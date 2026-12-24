@@ -1,0 +1,192 @@
+package airfryer
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"reflect"
+	"testing"
+	"time"
+
+	"github.com/Steve-N-com/MQTTFryer/internal/config"
+	paho "github.com/eclipse/paho.mqtt.golang"
+)
+
+type fusionCommandFixture struct {
+	paho.Client
+	t                              *testing.T
+	f                              *Fusion
+	status                         string
+	temp, duration                 int
+	drawer                         *bool
+	writes                         []map[string]any
+	ack                            int
+	noAck, noChange, noPort, venus bool
+}
+
+func (r *fusionCommandFixture) IsConnectionOpen() bool { return true }
+func (r *fusionCommandFixture) Publish(topic string, qos byte, retain bool, payload interface{}) paho.Token {
+	r.t.Helper()
+	if qos != 1 || retain {
+		r.t.Fatal("unsafe publish flags")
+	}
+	if topic == "$aws/things/fixture-thing/shadow/get" {
+		return doneToken{}
+	}
+	if topic != "da_ctrl/fixture-thing/to_ncp" {
+		r.t.Fatal("unexpected topic")
+	}
+	var p struct {
+		CID, CN string
+		Data    struct {
+			Port       string         `json:"portName"`
+			Properties map[string]any `json:"properties"`
+		}
+	}
+	if err := json.Unmarshal(payload.([]byte), &p); err != nil {
+		r.t.Fatal(err)
+	}
+	// The production clock enforces one-second gaps; the in-memory fixture
+	// skips gaps to test validation and correlation without wall-clock delay.
+	r.f.lastSend = time.Time{}
+	reply := func(cid, cn, kind string, status int, data any) {
+		b, _ := json.Marshal(map[string]any{"cid": cid, "cn": cn, "type": kind, "status": status, "data": data})
+		r.f.messages <- relayMessage{"ncp", b}
+	}
+	switch p.CN {
+	case "getAllPorts":
+		ports := []map[string]string{{"portName": "Status", "direction": "read"}}
+		if !r.noPort {
+			ports = append(ports, map[string]string{"portName": "Control", "direction": "write"})
+		}
+		if r.venus {
+			ports = append(ports, map[string]string{"portName": "devcurst_s", "direction": "read"})
+		}
+		reply(p.CID, p.CN, "response", 0, ports)
+	case "getPort":
+		if p.Data.Port != "Status" {
+			r.t.Fatal("unexpected status port")
+		}
+		props := map[string]any{"status": r.status, "temp": r.temp, "time": r.duration, "cur_time": 300, "temp_unit": false}
+		if r.drawer != nil {
+			props["drw_opn"] = *r.drawer
+		}
+		reply(p.CID, p.CN, "response", 0, map[string]any{"portName": "Status", "properties": props})
+	case "setPort":
+		if p.Data.Port != "Control" {
+			r.t.Fatal("unexpected write port")
+		}
+		r.writes = append(r.writes, p.Data.Properties)
+		// Unrelated response, same-CID event, wrong command and wrong port must not count.
+		reply("other", p.CN, "response", 0, nil)
+		reply(p.CID, p.CN, "event", 0, nil)
+		reply(p.CID, "getPort", "response", 0, nil)
+		reply(p.CID, p.CN, "response", 0, map[string]string{"portName": "Other"})
+		if !r.noAck {
+			reply(p.CID, p.CN, "response", r.ack, nil)
+		}
+		if r.ack == 0 && !r.noChange {
+			r.status = p.Data.Properties["status"].(string)
+			if v, ok := p.Data.Properties["temp"]; ok {
+				r.temp = int(v.(float64))
+			}
+			if v, ok := p.Data.Properties["time"]; ok {
+				r.duration = int(v.(float64))
+			}
+		}
+	default:
+		r.t.Fatal("unexpected NCP operation")
+	}
+	return doneToken{}
+}
+
+func newCommandFixture(t *testing.T, status string) (*Fusion, *fusionCommandFixture) {
+	t.Helper()
+	closed := false
+	f := &Fusion{cfg: config.Device{CloudThing: "fixture-thing", Model: "HD9285", AllowCommands: true, AllowStartCommands: true}, expiry: time.Now().Add(time.Hour), messages: make(chan relayMessage, 64)}
+	r := &fusionCommandFixture{t: t, f: f, status: status, temp: 180, duration: 600, drawer: &closed}
+	f.client = r
+	return f, r
+}
+
+func TestFusionCommands(t *testing.T) {
+	for _, tc := range []struct {
+		name, value, before, after string
+		props                      map[string]any
+	}{
+		{"pause", "", "cooking", "pause", map[string]any{"status": "pause"}},
+		{"stop", "", "cooking", "standby", map[string]any{"status": "standby"}},
+		{"set_temperature", "190", "idle", "setting", map[string]any{"status": "setting", "temp": float64(190), "temp_unit": false}},
+		{"set_duration_seconds", "720", "setting", "setting", map[string]any{"status": "setting", "time": float64(720), "temp_unit": false}},
+		{"start", "", "setting", "cooking", map[string]any{"status": "cooking"}},
+		{"resume", "", "pause", "cooking", map[string]any{"status": "cooking"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, r := newCommandFixture(t, tc.before)
+			if err := f.Command(context.Background(), tc.name, tc.value); err != nil {
+				t.Fatal(err)
+			}
+			if len(r.writes) != 1 || !reflect.DeepEqual(r.writes[0], tc.props) || r.status != tc.after {
+				t.Fatal("wrong write or status")
+			}
+		})
+	}
+}
+
+func TestFusionCommandValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name, value, status string
+		change              func(*Fusion, *fusionCommandFixture)
+	}{
+		{"start", "", "setting", func(f *Fusion, _ *fusionCommandFixture) { f.cfg.AllowStartCommands = false }},
+		{"pause", "", "cooking", func(f *Fusion, _ *fusionCommandFixture) { f.cfg.AllowCommands = false }},
+		{"start", "", "idle", nil},
+		{"start", "unexpected", "setting", nil},
+		{"start", "", "setting", func(_ *Fusion, r *fusionCommandFixture) { r.drawer = nil }},
+		{"start", "", "setting", func(_ *Fusion, r *fusionCommandFixture) { *r.drawer = true }},
+		{"start", "", "setting", func(_ *Fusion, r *fusionCommandFixture) { r.temp = 201 }},
+		{"resume", "", "pause", func(_ *Fusion, r *fusionCommandFixture) { r.duration = 60 }},
+		{"set_temperature", "201", "idle", nil},
+		{"set_duration_seconds", "61", "idle", nil},
+		{"set_temperature", "180", "cooking", nil},
+		{"pause", "", "idle", nil},
+		{"stop", "", "standby", nil},
+		{"start", "", "setting", func(_ *Fusion, r *fusionCommandFixture) { r.noPort = true }},
+		{"start", "", "setting", func(_ *Fusion, r *fusionCommandFixture) { r.venus = true }},
+		{"start", "", "setting", func(f *Fusion, _ *fusionCommandFixture) { f.cfg.Model = "unknown" }},
+		{"unknown", "credential-fixture", "setting", nil},
+	} {
+		t.Run(tc.name+tc.status, func(t *testing.T) {
+			f, r := newCommandFixture(t, tc.status)
+			if tc.change != nil {
+				tc.change(f, r)
+			}
+			if err := f.Command(context.Background(), tc.name, tc.value); err == nil || len(r.writes) != 0 {
+				t.Fatal("invalid command wrote to device")
+			}
+		})
+	}
+}
+
+func TestFusionCommandAcknowledgement(t *testing.T) {
+	for _, tc := range []struct {
+		name                       string
+		ack                        int
+		noAck, noChange, uncertain bool
+	}{
+		{"busy", 1, false, false, false},
+		{"missing ack", 0, true, false, true},
+		{"ack without state change", 0, false, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, r := newCommandFixture(t, "setting")
+			r.ack, r.noAck, r.noChange = tc.ack, tc.noAck, tc.noChange
+			ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+			defer cancel()
+			err := f.Command(ctx, "start", "")
+			if err == nil || errors.Is(err, ErrCommandUnconfirmed) != tc.uncertain || len(r.writes) != 1 {
+				t.Fatalf("incorrect outcome %v, writes %d", err, len(r.writes))
+			}
+		})
+	}
+}

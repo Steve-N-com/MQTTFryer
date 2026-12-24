@@ -3,6 +3,7 @@ package mqtt
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -56,7 +57,39 @@ func (m *Monitor) set(key string, v DeviceStatus) {
 	m.snapshot.Devices[key] = v
 }
 
-type command struct{ name, value string }
+type command struct {
+	name, value string
+	ctx         context.Context
+	received    time.Time
+}
+
+func commandNames(d config.Device) []string {
+	if !d.AllowCommands {
+		return nil
+	}
+	names := []string{"pause", "stop", "set_temperature", "set_duration_seconds"}
+	if d.Adapter == "fusion" && d.AllowStartCommands {
+		names = append(names, "start", "resume")
+	}
+	return names
+}
+func commandPayloadAllowed(name string, retained, duplicate bool, length int) bool {
+	if retained || duplicate || length > 16 {
+		return false
+	}
+	switch name {
+	case "pause", "stop", "start", "resume":
+		return length == 0
+	case "set_temperature", "set_duration_seconds":
+		return length > 0
+	default:
+		return false
+	}
+}
+func (c command) fresh() bool {
+	return c.ctx != nil && c.ctx.Err() == nil && time.Since(c.received) <= 10*time.Second
+}
+
 type worker struct {
 	cfg      config.Device
 	refresh  chan struct{}
@@ -82,7 +115,7 @@ func Run(ctx context.Context, c config.Config, monitor *Monitor, store *config.S
 		scheme = "ssl"
 	}
 	opts := paho.NewClientOptions().AddBroker(scheme+"://"+net.JoinHostPort(strings.Trim(c.MQTT.Host, "[]"), fmt.Sprint(c.MQTT.Port))).SetClientID(c.MQTT.ClientID).SetUsername(c.MQTT.Username).SetPassword(c.MQTT.Password).SetAutoReconnect(false).SetConnectRetry(false).SetConnectTimeout(5*time.Second).SetDialer(&net.Dialer{Timeout: 5 * time.Second}).SetCleanSession(true).SetOrderMatters(false).SetWill(prefix+"/bridge/available", "offline", c.MQTT.QoS, true)
-	onConnected := func(client paho.Client) {
+	onConnected := func(client paho.Client, connCtx context.Context) {
 		client.Publish(prefix+"/bridge/available", c.MQTT.QoS, true, "online")
 		watchSubscription := func(t paho.Token, device, command string) {
 			if !t.WaitTimeout(2*time.Second) || t.Error() != nil {
@@ -103,23 +136,21 @@ func Run(ctx context.Context, c config.Config, monitor *Monitor, store *config.S
 				}
 			})
 			go watchSubscription(t, w.cfg.Key(), "refresh")
-			if w.cfg.AllowCommands {
-				for _, name := range []string{"pause", "stop", "set_temperature", "set_duration_seconds"} {
-					name := name
-					t := client.Subscribe(base+"/"+name, c.MQTT.QoS, func(_ paho.Client, m paho.Message) {
-						if ctx.Err() != nil || m.Retained() || m.Duplicate() || len(m.Payload()) > 16 || ((name == "pause" || name == "stop") && len(m.Payload()) != 0) {
-							slog.Warn("MQTT command ignored", "device", w.cfg.Key(), "command", name, "retained", m.Retained(), "duplicate", m.Duplicate())
-							return
-						}
-						select {
-						case w.commands <- command{name, string(m.Payload())}:
-							slog.Info("MQTT command queued", "device", w.cfg.Key(), "command", name)
-						default:
-							slog.Warn("MQTT command dropped; queue full", "device", w.cfg.Key(), "command", name)
-						}
-					})
-					go watchSubscription(t, w.cfg.Key(), name)
-				}
+			for _, name := range commandNames(w.cfg) {
+				name := name
+				t := client.Subscribe(base+"/"+name, c.MQTT.QoS, func(_ paho.Client, m paho.Message) {
+					if connCtx.Err() != nil || !commandPayloadAllowed(name, m.Retained(), m.Duplicate(), len(m.Payload())) {
+						slog.Warn("MQTT command ignored", "device", w.cfg.Key(), "command", name, "retained", m.Retained(), "duplicate", m.Duplicate())
+						return
+					}
+					select {
+					case w.commands <- command{name: name, value: string(m.Payload()), ctx: connCtx, received: time.Now()}:
+						slog.Info("MQTT command queued", "device", w.cfg.Key(), "command", name)
+					default:
+						slog.Warn("MQTT command dropped; queue full", "device", w.cfg.Key(), "command", name)
+					}
+				})
+				go watchSubscription(t, w.cfg.Key(), name)
 			}
 			signal(w.refresh)
 		}
@@ -148,10 +179,18 @@ func Run(ctx context.Context, c config.Config, monitor *Monitor, store *config.S
 	brokerDone := make(chan struct{})
 	go func() {
 		defer close(brokerDone)
+		var cancelConnection context.CancelFunc
 		runBroker(ctx, opts, c.MQTT, time.Duration(c.MQTT.RetryIntervalSeconds())*time.Second, monitor, func(client paho.Client) {
 			setActive(client)
-			onConnected(client)
-		}, func() { setActive(nil) }, func() {
+			connCtx, cancel := context.WithCancel(ctx)
+			cancelConnection = cancel
+			onConnected(client, connCtx)
+		}, func() {
+			if cancelConnection != nil {
+				cancelConnection()
+			}
+			setActive(nil)
+		}, func() {
 			<-workersDone
 			for _, w := range workers {
 				publish(w.cfg.Key()+"/available", "offline", true)
@@ -173,7 +212,7 @@ func Run(ctx context.Context, c config.Config, monitor *Monitor, store *config.S
 func (w *worker) run(ctx context.Context, m *Monitor, publish func(string, string, bool), store *config.Store) {
 	base := w.cfg.Key() + "/"
 	logger := slog.With("device", w.cfg.Key())
-	logger.Info("device worker starting", "host", w.cfg.Host, "port", w.cfg.Port, "scheme", w.cfg.Scheme, "idle_seconds", w.cfg.IdleSeconds, "cooking_seconds", w.cfg.CookingSeconds, "retry_seconds", w.cfg.RetrySeconds, "commands_enabled", w.cfg.AllowCommands)
+	logger.Info("device worker starting", "host", w.cfg.Host, "port", w.cfg.Port, "scheme", w.cfg.Scheme, "idle_seconds", w.cfg.IdleSeconds, "cooking_seconds", w.cfg.CookingSeconds, "retry_seconds", w.cfg.RetrySeconds, "commands_enabled", w.cfg.AllowCommands, "start_commands_enabled", w.cfg.AllowStartCommands)
 	defer logger.Info("device worker stopped")
 	var adapter interface {
 		airfryer.Adapter
@@ -254,11 +293,19 @@ func (w *worker) run(ctx context.Context, m *Monitor, publish func(string, strin
 			if ctx.Err() != nil {
 				return
 			}
-			if e := adapter.Command(ctx, cmd.name, cmd.value); e != nil {
+			if !cmd.fresh() {
+				logger.Warn("MQTT command expired or connection lost", "command", cmd.name)
 				publish(base+"command_result", cmd.name+": rejected", false)
-			} else {
-				publish(base+"command_result", cmd.name+": accepted", false)
+				continue
 			}
+			e := adapter.Command(cmd.ctx, cmd.name, cmd.value)
+			result := "accepted"
+			if errors.Is(e, airfryer.ErrCommandUnconfirmed) {
+				result = "unconfirmed"
+			} else if e != nil {
+				result = "rejected"
+			}
+			publish(base+"command_result", cmd.name+": "+result, false)
 		}
 	}
 }

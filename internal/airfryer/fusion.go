@@ -27,7 +27,7 @@ type relayMessage struct {
 	body []byte
 }
 
-// Fusion is read-only. Read and Close are serialized by the device worker;
+// Read, Command and Close are serialized by the device worker;
 // MQTT callbacks only enqueue bounded, private response messages.
 type Fusion struct {
 	cfg              config.Device
@@ -37,6 +37,9 @@ type Fusion struct {
 	expiry           time.Time
 	refresh, pending string
 	port             string
+	controlPort      string
+	lastNCPRead      bool
+	lastSend         time.Time
 	messages         chan relayMessage
 }
 
@@ -61,9 +64,9 @@ func (f *Fusion) disconnect() {
 		f.client = nil
 		slog.Info("FUSION cloud disconnected", "device", f.cfg.Key())
 	}
-	f.port = ""
+	f.port, f.controlPort = "", ""
+	f.lastNCPRead = false
 }
-func (f *Fusion) Command(context.Context, string, string) error { return ErrUnsupported }
 
 func waitRelay(ctx context.Context, t paho.Token) error {
 	deadline := time.NewTimer(8 * time.Second)
@@ -182,17 +185,35 @@ func (f *Fusion) connect(ctx context.Context) error {
 }
 func (f *Fusion) shadow() string { return "$aws/things/" + f.cfg.CloudThing + "/shadow" }
 func (f *Fusion) ncp() string    { return "da_ctrl/" + f.cfg.CloudThing }
-func (f *Fusion) send(ctx context.Context, command, port string) (string, error) {
+func (f *Fusion) send(ctx context.Context, command, port string, properties map[string]any) (string, error) {
+	// Keep NCP operations serialized, with a gap between all sends.
+	if delay := time.Until(f.lastSend.Add(time.Second)); delay > 0 {
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return "", errors.New("FUSION request canceled")
+		case <-timer.C:
+		}
+	}
+	if ctx.Err() != nil {
+		return "", errors.New("FUSION request canceled")
+	}
 	cid, e := randomHex(4)
 	if e != nil {
 		return "", e
 	}
 	body := map[string]any{"cid": cid, "time": time.Now().UTC().Format("2006-01-02T15:04:05Z"), "type": "command", "cn": command, "ct": "mobile"}
 	if port != "" {
-		body["data"] = map[string]string{"portName": port}
+		data := map[string]any{"portName": port}
+		if properties != nil {
+			data["properties"] = properties
+		}
+		body["data"] = data
 	}
 	b, _ := json.Marshal(body)
-	slog.Info("FUSION NCP read requested", "device", f.cfg.Key(), "operation", command, "port", port)
+	slog.Info("FUSION NCP request", "device", f.cfg.Key(), "operation", command, "port", port)
+	f.lastSend = time.Now()
 	return cid, waitRelay(ctx, f.client.Publish(f.ncp()+"/to_ncp", 1, false, b))
 }
 
@@ -274,6 +295,7 @@ func parseFusionState(data json.RawMessage, port string) (State, error) {
 }
 
 func (f *Fusion) Read(ctx context.Context) (State, error) {
+	f.lastNCPRead = false
 	if err := f.connect(ctx); err != nil {
 		return State{}, err
 	}
@@ -294,7 +316,7 @@ func (f *Fusion) Read(ctx context.Context) (State, error) {
 	if f.port == "" {
 		command = "getAllPorts"
 	}
-	cid, err := f.send(ctx, command, f.port)
+	cid, err := f.send(ctx, command, f.port, nil)
 	if err != nil {
 		return State{}, err
 	}
@@ -335,7 +357,7 @@ func (f *Fusion) Read(ctx context.Context) (State, error) {
 			slog.Info("FUSION NCP response", "device", f.cfg.Key(), "operation", command, "status", *reply.Status)
 			if *reply.Status != 0 {
 				if *reply.Status == 8 {
-					f.port = ""
+					f.port, f.controlPort = "", ""
 				}
 				if shadowOff {
 					return State{Available: true, Status: "standby"}, nil
@@ -344,20 +366,15 @@ func (f *Fusion) Read(ctx context.Context) (State, error) {
 			}
 			if command == "getAllPorts" {
 				f.port = findStatusPort(reply.Data)
+				f.controlPort = findFusionControlPort(reply.Data)
 				if f.port == "" {
 					if shadowOff {
 						return State{Available: true, Status: "standby"}, nil
 					}
 					return State{}, errors.New("FUSION airfryer status port not advertised")
 				}
-				// One outstanding NCP request at a time; pace successive requests.
-				select {
-				case <-ctx.Done():
-					return State{}, errors.New("FUSION read canceled")
-				case <-time.After(time.Second):
-				}
 				command = "getPort"
-				cid, err = f.send(ctx, command, f.port)
+				cid, err = f.send(ctx, command, f.port, nil)
 				if err != nil {
 					return State{}, err
 				}
@@ -372,6 +389,7 @@ func (f *Fusion) Read(ctx context.Context) (State, error) {
 			}
 			s, e := parseFusionState(reply.Data, f.port)
 			if e == nil {
+				f.lastNCPRead = true
 				b, _ := json.Marshal(s)
 				slog.Info("FUSION device state read", "device", f.cfg.Key(), "state", string(b))
 			}

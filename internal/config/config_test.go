@@ -260,3 +260,39 @@ func TestMQTTTLSOptions(t *testing.T) {
 		t.Fatal("TLS settings did not persist")
 	}
 }
+
+func TestFusionCommandOptions(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := s.Get()
+	c.Devices = []Device{{Name: "fryer", Location: "room", Model: "HD9285", Adapter: "fusion", AllowCommands: true}}
+	if err = s.Update(c); err != nil {
+		t.Fatal(err)
+	}
+	c.Devices[0].AllowStartCommands = true
+	if err = s.Update(c); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := Open(filepath.Dir(s.path))
+	if err != nil || !reloaded.Get().Devices[0].AllowStartCommands {
+		t.Fatal("start opt-in not persisted")
+	}
+	c.Devices[0].AllowCommands = false
+	if c.Validate() == nil {
+		t.Fatal("start enabled without non-start opt-in")
+	}
+	c.Devices[0].AllowCommands = true
+	c.Devices[0].Adapter = "spectre"
+	if c.Validate() == nil {
+		t.Fatal("local start unexpectedly enabled")
+	}
+	if err := s.ProvisionCloud("room/fryer", "fixture-thing", "fixture-refresh"); err != nil {
+		t.Fatal(err)
+	}
+	d := s.Get().Devices[0]
+	if d.AllowCommands || d.AllowStartCommands {
+		t.Fatal("reprovision retained command permissions")
+	}
+}

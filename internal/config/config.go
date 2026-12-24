@@ -59,6 +59,7 @@ type Device struct {
 	CloudThing           string `yaml:"cloud_thing,omitempty" json:"-"`
 	CloudRefreshToken    string `yaml:"cloud_refresh_token,omitempty" json:"-"`
 	AllowCommands        bool   `yaml:"allow_commands" json:"allow_commands"`
+	AllowStartCommands   bool   `yaml:"allow_start_commands" json:"allow_start_commands"`
 }
 type Config struct {
 	MQTT    MQTT     `yaml:"mqtt" json:"mqtt"`
@@ -175,8 +176,14 @@ func (c Config) Validate() error {
 		if d.Adapter != "spectre" && d.Adapter != "fusion" {
 			return fmt.Errorf("unsupported adapter for %s", key)
 		}
-		if d.Adapter == "fusion" && (d.AllowCommands || (d.CloudThing != "" && !ValidThing(d.CloudThing))) {
-			return errors.New("invalid FUSION configuration; cloud relay is read-only")
+		if d.Adapter == "fusion" && d.CloudThing != "" && !ValidThing(d.CloudThing) {
+			return errors.New("invalid FUSION thing name")
+		}
+		if d.Adapter == "fusion" && d.AllowCommands && !strings.HasPrefix(strings.ToUpper(d.Model), "HD928") {
+			return errors.New("FUSION commands require a configured HD928x model")
+		}
+		if d.AllowStartCommands && (!d.AllowCommands || d.Adapter != "fusion") {
+			return errors.New("start commands require FUSION and allow_commands")
 		}
 		if d.Scheme != "http" && d.Scheme != "https" {
 			return errors.New("device scheme must be http or https")
@@ -338,6 +345,7 @@ func (s *Store) ProvisionCloud(key, thing, refresh string) error {
 		if c.Devices[i].Key() == key {
 			c.Devices[i].Adapter = "fusion"
 			c.Devices[i].AllowCommands = false
+			c.Devices[i].AllowStartCommands = false
 			return s.updateSecrets(c, Secrets{Devices: map[string]DeviceSecrets{key: {CloudThing: &thing, CloudRefreshToken: &refresh}}})
 		}
 	}

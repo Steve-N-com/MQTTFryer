@@ -2,7 +2,7 @@
 
 A standalone Go bridge from compatible Philips Airfryers to MQTT. GPL-3.0.
 
-**Experimental: local SPECTRE API for HD9285/HD9280/HD9255, tested with simulated HTTP/TLS appliances only. No physical appliance or firmware compatibility has been verified.** LAN discovery, HomeID credential import and non-start settings are also experimental. FUSION cloud relay is experimental and read-only; it is not yet verified against a physical appliance. Remote heating is deliberately unsupported pending hardware verification.
+**Experimental: local SPECTRE API for HD9285/HD9280/HD9255, tested with simulated HTTP/TLS appliances only. No physical appliance or firmware compatibility has been verified.** LAN discovery, HomeID credential import and non-start settings are also experimental. FUSION cloud relay and its optional HD928x commands are experimental and have not been verified against a physical appliance. Remote heating is disabled by default.
 
 ## Quick start
 
@@ -26,7 +26,7 @@ MQTTFryer writes timestamped structured logs to standard output (available in Po
 
 ## FUSION cloud relay (experimental)
 
-Cloud-only HD9285 firmware (including 1.6.2/0.6.8) may report no local credentials. Save an Airfryer name and location, sign in with HomeID, select the matching **FUSION cloud relay** entry and confirm. A local host is optional. No migration API is invoked for this option. The relay uses HomeID OAuth refresh and the EU Philips AWS IoT WSS broker, then reads the selected thing's shadow and NCP status port. It publishes the same validated telemetry topics as local mode. Cloud polling is capped at one automatic read per 60 seconds when idle or 20 seconds when cooking (retry at least 30 seconds). If the device is asleep, wake it at its physical control panel; remote writes, wake and heating are disabled. Cloud connectivity and the unofficial vendor protocol are required. No physical or live-cloud verification has been performed.
+Cloud-only HD9285 firmware (including 1.6.2/0.6.8) may report no local credentials. Save an Airfryer name and location, sign in with HomeID, select the matching **FUSION cloud relay** entry and confirm. A local host is optional. No migration API is invoked for this option. The relay uses HomeID OAuth refresh and the EU Philips AWS IoT WSS broker, then reads the selected thing's shadow and NCP status port. It publishes the same validated telemetry topics as local mode. Cloud polling is capped at one automatic read per 60 seconds when idle or 20 seconds when cooking (retry at least 30 seconds). If the device is asleep, wake it at its physical control panel; remote wake is not implemented. HD928x FUSION commands require a separate explicit opt-in (see below). Cloud connectivity and the unofficial vendor protocol are required. No physical or live-cloud verification has been performed.
 
 A writable private configuration directory is required to persist rotated refresh tokens (file mode 0600). The `fusion` adapter uses write-only `cloud_thing` and `cloud_refresh_token` settings; normally these are populated by the HomeID web flow. Each cloud device needs a separate HomeID sign-in. Never commit or share the runtime configuration. Re-run HomeID setup if a token is revoked. Local `spectre` devices continue to work independently.
 
@@ -80,9 +80,23 @@ Base: `<topic_prefix>/<location>/<name>`. The default prefix is `airfryer`. Ever
 | `pause`, `stop` | experimental empty-payload commands; require `allow_commands: true` |
 | `set_temperature` | experimental integer target in current device unit (40–200 °C or 104–392 °F) |
 | `set_duration_seconds` | experimental duration, 60–3600 seconds in whole minutes |
-| `command_result` | non-retained accepted/rejected result, not a physical confirmation |
+| `start`, `resume` | experimental empty-payload FUSION HD928x commands; require both command flags |
+| `command_result` | non-retained `<command>: accepted/rejected/unconfirmed` result |
 
-Pause/stop and setting commands first read current device state. Settings are restricted to idle/setting states and the current reported temperature unit. Start, resume and keep-warm are intentionally not implemented; control is disabled by default. Never rely on this integration as a safety mechanism. Use the appliance's physical controls when necessary. Retained commands and messages marked duplicate are ignored. Commands are not retried automatically.
+Pause/stop and setting commands first read current device state. Settings are restricted to idle/setting states and the current reported temperature unit. Both adapters default to read-only; local SPECTRE supports non-start commands only. FUSION writes initially support the HD928x family with advertised `Status` read and `Control` write ports (not Venus). Set the actual model, e.g. HD9285, and explicitly opt in per device:
+
+```yaml
+devices:
+  - model: HD9285
+    adapter: fusion
+    allow_commands: true
+    allow_start_commands: false
+    # Keep the existing location, name and private HomeID configuration.
+```
+
+Set `allow_start_commands: true` only if you deliberately want remote heating; non-start commands must also be enabled. Start requires the appliance to already be in setting state; resume requires pause. Both require a fresh confirmed closed drawer and valid reported temperature, unit and duration; resume also requires valid remaining time. No automatic wake, keep-warm, or cooking-settings-plus-start sequence is implemented. Both flags are editable in the web interface and cleared on HomeID reprovisioning. Only use remote heating while present and supervising the appliance. Restrict command topics to trusted MQTT clients with broker authentication and ACLs; use verified TLS. Never rely on this integration for safety or emergency stop.
+
+FUSION writes require a correlated NCP acknowledgement with status 0 and a subsequent fresh NCP status read confirming the requested state/value. `unconfirmed` means a write may have taken effect but acknowledgement or state confirmation was missing. Check the physical appliance; do not blindly resend. SPECTRE `accepted` indicates a valid HTTP acknowledgement only. No application-level write retries; broker replays marked retained or duplicate are ignored, and queued commands expire after 10 seconds or broker disconnect. Never publish retained commands (MQTT 3 brokers may forward live retained publishes without the retained flag).
 
 The bridge publishes `<topic_prefix>/bridge/available` using an MQTT last will. Device availability goes offline on connection or authentication failure. If the bridge crashes, device retained values may remain until it restarts; consult bridge availability. Use unique MQTT client IDs for separately deployed bridge instances. Set `mqtt.retry_seconds` (default 30; 1–86400 seconds) to control the delay between failed connection attempts and after a lost connection. MQTTFryer retries indefinitely, logs an initial attempt, changes in safe failure category and successful recovery, and displays the last connection error in the status UI while disconnected. Idle/cooking/retry polling is configurable in seconds per device.
 

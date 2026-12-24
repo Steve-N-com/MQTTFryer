@@ -7,6 +7,9 @@ import (
 
 var ErrUnsupported = errors.New("unsupported or disabled appliance command")
 
+// ErrCommandUnconfirmed means a write may have reached the appliance; never retry automatically.
+var ErrCommandUnconfirmed = errors.New("appliance command outcome unconfirmed")
+
 type State struct {
 	Available          bool   `json:"available"`
 	Status             string `json:"status"`
