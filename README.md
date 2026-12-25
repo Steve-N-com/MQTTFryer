@@ -141,6 +141,8 @@ For openHAB 5.x, create a Generic MQTT Thing and map Number and String channels 
 
 ## Build and test
 
+Use Go 1.27.5 or newer (the Docker build pins Go 1.27.5 and Alpine 3.25.1, applying available Alpine package updates at build time).
+
 ```sh
 go mod download
 go vet ./...
