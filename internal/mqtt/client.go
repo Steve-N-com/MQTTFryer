@@ -256,6 +256,17 @@ func (w *worker) run(ctx context.Context, m *Monitor, publish func(string, strin
 		}
 	}
 	defer adapter.Close()
+	telemetry := &deviceTelemetry{key: w.cfg.Key(), monitor: m, publish: publish, updates: make(chan struct{}, 1)}
+	countdownCtx, stopCountdown := context.WithCancel(ctx)
+	countdownDone := make(chan struct{})
+	go func() {
+		defer close(countdownDone)
+		telemetry.run(countdownCtx)
+	}()
+	defer func() {
+		stopCountdown()
+		<-countdownDone
+	}()
 	online := false
 	interval := time.Duration(w.cfg.IdleSeconds) * time.Second
 	for {
@@ -266,15 +277,12 @@ func (w *worker) run(ctx context.Context, m *Monitor, publish func(string, strin
 		if ctx.Err() != nil {
 			return
 		}
-		state := DeviceStatus{State: s, Updated: time.Now()}
+		telemetry.report(s, e, time.Now())
 		if e != nil {
 			online = false
-			state.Error = e.Error()
-			publish(base+"available", "offline", true)
 			interval = time.Duration(w.cfg.RetrySeconds) * time.Second
 			logger.Warn("device offline; retry scheduled", "retry_seconds", w.cfg.RetrySeconds)
 		} else {
-			publishState(base, s, publish)
 			if !online {
 				logger.Info("device online")
 			}
@@ -295,7 +303,6 @@ func (w *worker) run(ctx context.Context, m *Monitor, publish func(string, strin
 				interval = minimum
 			}
 		}
-		m.set(w.cfg.Key(), state)
 		timer := time.NewTimer(interval)
 		select {
 		case <-ctx.Done():
@@ -315,9 +322,8 @@ func (w *worker) run(ctx context.Context, m *Monitor, publish func(string, strin
 					return adapter.Command(commandCtx, name, value)
 				}
 				state, err := adapter.Read(commandCtx)
-				if err == nil {
-					publishState(base, state, publish)
-					m.set(w.cfg.Key(), DeviceStatus{State: state, Updated: time.Now()})
+				if commandCtx.Err() == nil {
+					telemetry.report(state, err, time.Now())
 				}
 				return err
 			}, func(name, result string) {
