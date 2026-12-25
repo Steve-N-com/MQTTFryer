@@ -1,3 +1,7 @@
+// Package config defines the YAML configuration and manages private,
+// atomic updates to config.yaml. Runtime snapshots are protected by a
+// mutex; JSON responses omit credential fields and operator revisions
+// control when bridge workers must restart.
 package config
 
 import (
@@ -19,6 +23,8 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// MQTT contains user-configurable broker connection, topic, QoS, TLS and
+// retry settings. Password is stored in private YAML but omitted from JSON.
 type MQTT struct {
 	Host                  string `yaml:"host" json:"host"`
 	Port                  int    `yaml:"port" json:"port"`
@@ -33,11 +39,16 @@ type MQTT struct {
 	TLSInsecureSkipVerify bool   `yaml:"tls_insecure_skip_verify" json:"tls_insecure_skip_verify"`
 	RetrySeconds          int    `yaml:"retry_seconds" json:"retry_seconds"`
 }
+// Web configures the HTTP listener and administrator authentication.
+// PasswordHash is a bcrypt hash and is excluded from JSON responses.
 type Web struct {
 	Listen       string `yaml:"listen" json:"listen"`
 	Username     string `yaml:"username" json:"username"`
 	PasswordHash string `yaml:"password_hash" json:"-"`
 }
+// Device configures one appliance, its transport, polling and command
+// permissions. Location and Name together form its MQTT identity. Local and
+// cloud credentials are private YAML fields and are omitted from API JSON.
 type Device struct {
 	Name                 string `yaml:"name" json:"name"`
 	Location             string `yaml:"location" json:"location"`
@@ -61,12 +72,15 @@ type Device struct {
 	AllowCommands        bool   `yaml:"allow_commands" json:"allow_commands"`
 	AllowStartCommands   bool   `yaml:"allow_start_commands" json:"allow_start_commands"`
 }
+// Config is the complete mountable application configuration.
 type Config struct {
 	MQTT    MQTT     `yaml:"mqtt" json:"mqtt"`
 	Web     Web      `yaml:"web" json:"web"`
 	Devices []Device `yaml:"devices" json:"devices"`
 }
 
+// Default returns the initial configuration without device credentials.
+// The administrator interface remains locked until a bcrypt hash is set.
 func Default() Config {
 	return Config{MQTT: MQTT{Host: "localhost", Port: 1883, TopicPrefix: "airfryer", ClientID: "mqttfryer", QoS: 1, RetrySeconds: 30}, Web: Web{Listen: "127.0.0.1:8080", Username: "admin"}, Devices: []Device{}}
 }
@@ -79,7 +93,9 @@ func (m MQTT) RetryIntervalSeconds() int {
 	}
 	return m.RetrySeconds
 }
+// Key returns the unique location/name identifier used by MQTT and the web API.
 func (d Device) Key() string { return d.Location + "/" + d.Name }
+// Defaults fills omitted device transport and polling settings on a copy.
 func (d Device) Defaults() Device {
 	if d.Adapter == "" {
 		d.Adapter = "spectre"
@@ -114,6 +130,8 @@ func (d Device) Defaults() Device {
 	}
 	return d
 }
+// Validate checks endpoints, topic identities, credentials, command
+// permissions and polling ranges without establishing network connections.
 func (c Config) Validate() error {
 	if c.MQTT.Host == "" || c.MQTT.Port < 1 || c.MQTT.Port > 65535 || c.MQTT.QoS > 2 {
 		return errors.New("invalid MQTT settings")
@@ -219,6 +237,9 @@ func (c Config) Validate() error {
 	return nil
 }
 
+// Store owns the in-memory configuration, disk path and worker revision.
+// Use its methods rather than mutating shared configuration or writing the
+// file directly. Updates require a writable mounted configuration directory.
 type Store struct {
 	mu       sync.RWMutex
 	path     string
@@ -227,6 +248,8 @@ type Store struct {
 	revision uint64
 }
 
+// Open loads and validates config.yaml from dir, creating a private default
+// file if none exists. It checks whether the directory supports updates.
 func Open(dir string) (*Store, error) {
 	path := filepath.Join(dir, "config.yaml")
 	s := &Store{path: path}
@@ -260,6 +283,8 @@ func Open(dir string) (*Store, error) {
 	s.writable = probeWritable(dir)
 	return s, nil
 }
+// probeWritable tests directory writability by creating and removing a
+// temporary file, which is required for atomic replacement.
 func probeWritable(dir string) bool {
 	f, e := os.CreateTemp(dir, ".write-test-")
 	if e != nil {
@@ -270,6 +295,8 @@ func probeWritable(dir string) bool {
 	_ = os.Remove(name)
 	return true
 }
+// Get returns a copy of the current configuration, including private fields.
+// Only the JSON representation redacts secrets; never log this value.
 func (s *Store) Get() Config {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -277,10 +304,12 @@ func (s *Store) Get() Config {
 	c.Devices = append([]Device{}, c.Devices...)
 	return c
 }
+// Writable reports whether the configuration directory was writable at open.
 func (s *Store) Writable() bool { s.mu.RLock(); defer s.mu.RUnlock(); return s.writable }
 
 var thingPattern = regexp.MustCompile(`^[A-Za-z0-9:_-]{1,128}$`)
 
+// ValidThing checks the allowed syntax of an appliance's cloud thing name.
 func ValidThing(v string) bool { return thingPattern.MatchString(v) }
 
 // RuntimeConfig returns a snapshot and revision; automatic token rotations do
@@ -293,6 +322,8 @@ func (s *Store) RuntimeConfig() (Config, uint64) {
 	return c, s.revision
 }
 
+// DeviceSecrets provides explicit credential updates for a selected device.
+// Nil leaves a field unchanged; a pointer to an empty string requests clearing it.
 type DeviceSecrets struct {
 	ClientID          *string `json:"client_id"`
 	ClientSecret      *string `json:"client_secret"`
@@ -300,13 +331,20 @@ type DeviceSecrets struct {
 	CloudThing        *string `json:"cloud_thing"`
 	CloudRefreshToken *string `json:"cloud_refresh_token"`
 }
+// Secrets carries write-only credential changes alongside a configuration
+// update. The values must never be logged or returned to the browser.
 type Secrets struct {
 	MQTTPassword *string                  `json:"mqtt_password"`
 	WebPassword  *string                  `json:"web_password"`
 	Devices      map[string]DeviceSecrets `json:"devices"`
 }
 
+// Update saves validated non-secret configuration changes, preserving
+// applicable stored secrets.
 func (s *Store) Update(c Config) error { return s.UpdateSecrets(c, Secrets{}) }
+// UpdateSecrets validates, merges and atomically saves a configuration and
+// its explicitly supplied credentials. Operator changes to devices or the
+// broker increment the worker revision.
 func (s *Store) UpdateSecrets(c Config, secrets Secrets) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -393,6 +431,9 @@ func (s *Store) RotateCloudToken(key, thing, old, next string) error {
 	return errors.New("cloud configuration changed; reauthenticate if needed")
 }
 
+// updateSecrets merges redacted API configuration with stored credentials.
+// The caller must hold the write lock; endpoint changes invalidate stale
+// local credentials and switching to FUSION clears local secrets.
 func (s *Store) updateSecrets(c Config, secrets Secrets) (err error) {
 	stage := "validation"
 	defer func() {
@@ -502,6 +543,8 @@ func (s *Store) updateSecrets(c Config, secrets Secrets) (err error) {
 	return nil
 }
 
+// persist writes a private temporary file, synchronizes it and atomically
+// renames it over the configuration. The caller must hold the write lock.
 func (s *Store) persist(c Config) error {
 	b, err := yaml.Marshal(c)
 	if err != nil {

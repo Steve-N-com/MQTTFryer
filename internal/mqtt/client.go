@@ -1,3 +1,10 @@
+// Package mqtt connects the appliance workers to the configured MQTT broker.
+// It publishes retained telemetry, receives bounded command batches, and
+// maintains a thread-safe status snapshot for the web interface.
+//
+// Each appliance has one worker for real I/O and an independent estimated
+// cooking countdown. Broker reconnects do not recreate or share appliance
+// command execution across devices.
 package mqtt
 
 import (
@@ -16,21 +23,27 @@ import (
 	paho "github.com/eclipse/paho.mqtt.golang"
 )
 
+// Snapshot is a point-in-time view of broker connectivity and device status.
 type Snapshot struct {
 	MQTTConnected bool                    `json:"mqtt_connected"`
 	MQTTError     string                  `json:"mqtt_error,omitempty"`
 	Devices       map[string]DeviceStatus `json:"devices"`
 }
+// DeviceStatus combines normalized telemetry, the latest read error and
+// the timestamp of the latest device read attempt (not a countdown tick).
 type DeviceStatus struct {
 	State   airfryer.State `json:"state"`
 	Error   string         `json:"error,omitempty"`
 	Updated time.Time      `json:"updated"`
 }
+// Monitor synchronizes status snapshots shared between workers and HTTP handlers.
 type Monitor struct {
 	mu       sync.RWMutex
 	snapshot Snapshot
 }
 
+// Get returns an independent snapshot map. State values and their optional
+// field pointers are treated as immutable by producers and callers.
 func (m *Monitor) Get() Snapshot {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -40,6 +53,7 @@ func (m *Monitor) Get() Snapshot {
 	}
 	return s
 }
+// Reset clears device and broker status for a new worker generation.
 func (m *Monitor) Reset() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -56,6 +70,8 @@ func (m *Monitor) set(key string, v DeviceStatus) {
 	m.snapshot.Devices[key] = v
 }
 
+// command models one queued operation or an ordered device batch. Its
+// context belongs to the broker connection that received it.
 type command struct {
 	name, value string
 	steps       []commandStep
@@ -64,6 +80,8 @@ type command struct {
 	received    time.Time
 }
 
+// commandNames selects subscribed individual control topics from operator
+// configuration; actual command execution still checks device capabilities.
 func commandNames(d config.Device) []string {
 	if !d.AllowCommands {
 		return nil
@@ -74,6 +92,8 @@ func commandNames(d config.Device) []string {
 	}
 	return names
 }
+// commandPayloadAllowed rejects retained, duplicate and malformed
+// individual command messages before admission to the bounded queue.
 func commandPayloadAllowed(name string, retained, duplicate bool, length int) bool {
 	if retained || duplicate || length > 16 {
 		return false
@@ -87,22 +107,29 @@ func commandPayloadAllowed(name string, retained, duplicate bool, length int) bo
 		return false
 	}
 }
+// fresh checks that a queued command is recent and its broker connection
+// has not been canceled.
 func (c command) fresh() bool {
 	return c.ctx != nil && c.ctx.Err() == nil && time.Since(c.received) <= 10*time.Second
 }
 
+// worker owns one appliance's refresh signal and bounded command queue.
 type worker struct {
 	cfg      config.Device
 	refresh  chan struct{}
 	commands chan command
 }
 
+// signal coalesces duplicate refresh or state-change signals without blocking.
 func signal(c chan struct{}) {
 	select {
 	case c <- struct{}{}:
 	default:
 	}
 }
+// Run starts one worker per configured appliance and owns the MQTT broker
+// lifecycle. It returns only after cancellation, device shutdown, final
+// availability publication and subscription logging tasks have completed.
 func Run(ctx context.Context, c config.Config, monitor *Monitor, store *config.Store) {
 	monitor.Reset()
 	slog.Info("MQTT worker starting", "tls", c.MQTT.TLS, "qos", c.MQTT.QoS, "devices", len(c.Devices), "retry_seconds", c.MQTT.RetryIntervalSeconds())
@@ -226,6 +253,8 @@ func Run(ctx context.Context, c config.Config, monitor *Monitor, store *config.S
 	subscriptions.Wait()
 }
 
+// run serializes device reads, explicit refreshes and commands while
+// the independent telemetry countdown estimates remaining cooking time.
 func (w *worker) run(ctx context.Context, m *Monitor, publish func(string, string, bool), store *config.Store) {
 	base := w.cfg.Key() + "/"
 	logger := slog.With("device", w.cfg.Key())
@@ -333,6 +362,8 @@ func (w *worker) run(ctx context.Context, m *Monitor, publish func(string, strin
 	}
 }
 
+// publishState publishes a full retained state snapshot and individual
+// telemetry topics. Empty values clear previously retained optional fields.
 func publishState(base string, s airfryer.State, publish func(string, string, bool)) {
 	b, _ := json.Marshal(s)
 	publish(base+"state", string(b), true)

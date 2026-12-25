@@ -9,6 +9,7 @@ A standalone Go bridge from compatible Philips Airfryers to MQTT. GPL-3.0.
 - [Development and contributing](CONTRIBUTING.md) — local builds, tests and CI.
 - [Security and vulnerability scans](SECURITY.md) — scan coverage, daily monitoring and reporting.
 - [Versioning and releases](RELEASING.md) — build numbers, image tags and publishing.
+- [Generated API reference](https://github.com/Steve-N-com/MQTTFryer/actions/workflows/documentation.yml) — Go packages, types and methods (Markdown and HTML artifacts).
 
 Local mode has no cloud runtime dependency; FUSION mode requires Philips cloud access. No application analytics are sent.
 

@@ -1,3 +1,7 @@
+// Package web provides the embedded administration interface, authenticated
+// configuration and status JSON endpoints, and temporary HomeID setup.
+// The health endpoint is intentionally unauthenticated; all other routes
+// require the configured bcrypt administrator credentials.
 package web
 
 import (
@@ -17,6 +21,8 @@ import (
 //go:embed index.html
 var page string
 
+// Server serves the embedded UI and API using a private configuration store
+// and the bridge monitor. It maintains temporary, in-memory setup sessions.
 type Server struct {
 	Store      *config.Store
 	Monitor    *mqtt.Monitor
@@ -25,6 +31,10 @@ type Server struct {
 }
 
 func secureEqual(a, b string) bool { return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1 }
+// ServeHTTP authenticates administrative requests, serves the UI and
+// dispatches API operations. Configuration writes require a same-origin
+// JSON request and writable storage. Read-only status/configuration responses
+// do not reveal saved credentials.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")

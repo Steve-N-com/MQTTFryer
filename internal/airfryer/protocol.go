@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Protocol mappings adapted from Philips HomeID for Home Assistant
 // (BSD-2-Clause; see THIRD_PARTY_NOTICES.md).
+
 package airfryer
 
 import (
@@ -10,6 +11,8 @@ import (
 	"github.com/Steve-N-com/MQTTFryer/internal/config"
 )
 
+// family identifies a recognized appliance protocol, independently of
+// whether the transport is local HTTP or the FUSION relay.
 type family string
 
 const (
@@ -33,6 +36,8 @@ func (p family) setting() string {
 	return "setting"
 }
 
+// modelFamily provides a conservative model-code hint; detected port and
+// telemetry evidence must still agree before commands are enabled.
 func modelFamily(model string) family {
 	model = strings.ToUpper(strings.TrimSpace(model))
 	switch {
@@ -54,6 +59,8 @@ type fusionPorts struct {
 	ambiguous                  bool
 }
 
+// discoverFusionPorts extracts recognized read/write endpoints and records
+// conflicting advertisements as ambiguous rather than guessing.
 func discoverFusionPorts(data json.RawMessage) fusionPorts {
 	var entries []struct {
 		Name      string `json:"portName"`
@@ -85,6 +92,8 @@ func discoverFusionPorts(data json.RawMessage) fusionPorts {
 	return p
 }
 
+// family classifies a FUSION appliance from advertised ports, typed state
+// and model evidence. Conflicting or insufficient evidence returns unknown.
 func (p fusionPorts) family(model string, s State, raw json.RawMessage) family {
 	if p.ambiguous {
 		return unknown
@@ -136,6 +145,7 @@ func (p fusionPorts) family(model string, s State, raw json.RawMessage) family {
 	return unknown
 }
 
+// writable reports whether the detected family has its expected control port.
 func (p fusionPorts) writable(f family) bool {
 	if p.ambiguous {
 		return false
@@ -150,6 +160,9 @@ func (p fusionPorts) writable(f family) bool {
 	}
 }
 
+// capabilities combines detected protocol, available telemetry and operator
+// opt-in. The result advertises possible commands, not permission to bypass
+// fresh state validation at execution time.
 func capabilities(d config.Device, p family, writable bool, s State, cloud bool) []string {
 	c := []string{"refresh"}
 	if !d.AllowCommands || p == unknown || !writable {
@@ -165,6 +178,8 @@ func capabilities(d config.Device, p family, writable bool, s State, cloud bool)
 	return c
 }
 
+// annotateState attaches transport/family and command capability metadata
+// to a normalized, validated state.
 func annotateState(s State, d config.Device, p family, writable, cloud bool) State {
 	transport := "local"
 	if cloud {

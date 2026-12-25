@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+
 package mqtt
 
 import (
@@ -104,6 +105,8 @@ func parseCommandBatch(payload []byte) ([]deviceCommands, error) {
 	return batches, nil
 }
 
+// allowedBatchStep validates the configured command allowlist and basic
+// payload ranges before an adapter performs device-specific validation.
 func allowedBatchStep(d config.Device, step commandStep) bool {
 	if step.name == "refresh" {
 		return step.value == ""

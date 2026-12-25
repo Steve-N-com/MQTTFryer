@@ -17,6 +17,9 @@ type RelayTokens struct {
 	Expires int    `json:"expires_in"`
 }
 
+// RefreshRelay exchanges a persisted refresh token for fresh OAuth material
+// and keeps the previous refresh token when the vendor does not rotate it.
+// The caller is responsible for persisting an actual rotation.
 func (c *Client) RefreshRelay(ctx context.Context, refresh string) (RelayTokens, error) {
 	var t RelayTokens
 	if refresh == "" {
@@ -37,6 +40,8 @@ func (c *Client) RefreshRelay(ctx context.Context, refresh string) (RelayTokens,
 	return t, nil
 }
 
+// Lifetime returns the advertised token lifetime capped at one hour,
+// with a one-hour fallback when the vendor omits it.
 func (t RelayTokens) Lifetime() time.Duration {
 	n := t.Expires
 	if n <= 0 || n > 3600 {
@@ -45,6 +50,8 @@ func (t RelayTokens) Lifetime() time.Duration {
 	return time.Duration(n) * time.Second
 }
 
+// RelayAuthorization obtains the cloud MQTT signature and account-scoped
+// user identifier from the vendor. Never log the returned values.
 func (c *Client) RelayAuthorization(ctx context.Context, t RelayTokens) (signature, user string, err error) {
 	var sig struct {
 		Signature string `json:"signature"`

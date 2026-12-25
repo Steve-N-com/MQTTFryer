@@ -13,6 +13,7 @@ import (
 // The path and raw file/crypto errors never leave this function.
 type brokerTLSSetupError string
 
+// Error returns a fixed, sanitized TLS setup diagnostic.
 func (e brokerTLSSetupError) Error() string { return string(e) }
 
 // brokerTLSConfig is called before each connection attempt, so replacing a

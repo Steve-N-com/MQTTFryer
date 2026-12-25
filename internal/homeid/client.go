@@ -1,4 +1,5 @@
-// Package homeid implements experimental, one-time credential provisioning.
+// Package homeid implements experimental credential provisioning and cloud
+// relay authorization for compatible Philips appliances.
 // Public OAuth client parameters and protocol adapted from Philips HomeID for
 // Home Assistant; see THIRD_PARTY_NOTICES.md.
 package homeid
@@ -28,16 +29,23 @@ const scope = "openid profile email offline_access DI.Account.read DI.AccountPro
 
 var modelPattern = regexp.MustCompile(`(?i)\b(?:HD9[0-9]{2}[0-9X]|NA[0-9]{3})\b`)
 
+// Client owns one HomeID session, its HTTP cookie jar and private tokens.
+// Use a separate instance per provisioning session or cloud adapter.
+// Calls are serialized by the owning session or device worker.
 type Client struct {
 	http                          *http.Client
 	auth, backend, iot            string
 	email, vtoken, token, refresh string
 }
+// Credentials contains private local appliance authentication material.
 type Credentials struct {
 	ID     string `json:"client_id"`
 	Secret string `json:"client_secret"`
 	Key    string `json:"encryption_key"`
 }
+// Appliance describes a HomeID registry entry including private identifiers
+// and possible credentials. Only a deliberately selected, sanitized
+// projection should be returned to the administration interface.
 type Appliance struct {
 	ID           string          `json:"id"`
 	UUID         string          `json:"uuid"`
@@ -55,6 +63,8 @@ type Appliance struct {
 	IoT          bool            `json:"-"`
 }
 
+// Credentials extracts available local client credentials, preferring the
+// complete nested credential object when present.
 func (a Appliance) Credentials() Credentials {
 	c := Credentials{ID: a.ClientID, Secret: a.ClientSecret}
 	if len(a.Local) > 0 {
@@ -72,16 +82,24 @@ func (a Appliance) Credentials() Credentials {
 	}
 	return c
 }
+// DetectedModel returns a recognized model code from model metadata, or
+// an empty string. It excludes user-assigned appliance labels.
 func (a Appliance) DetectedModel() string {
 	return strings.ToUpper(modelPattern.FindString(strings.ReplaceAll(a.Model+" "+a.ModelName, "_", " ")))
 }
+// Supported reports whether a recognized Airfryer model pattern appears in
+// the registry entry. This is a setup hint, not proof of device capabilities.
 func (a Appliance) Supported() bool {
 	return modelPattern.MatchString(strings.ReplaceAll(a.Model+" "+a.ModelName+" "+a.Name+" "+a.FriendlyName, "_", " "))
 }
+// New constructs an isolated HomeID HTTP session with bounded requests
+// and explicit redirect handling.
 func New() *Client {
 	jar, _ := cookiejar.New(nil)
 	return &Client{http: &http.Client{Timeout: 12 * time.Second, Jar: jar, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, auth: "https://cdc.accounts.home.id", backend: "https://www.backend.vbs.versuni.com", iot: "https://prod.eu-da.iot.versuni.com/api/da"}
 }
+// Nonce returns a cryptographically random, URL-safe session identifier.
+// It panics if secure system randomness is unavailable.
 func Nonce() string {
 	b := make([]byte, 32)
 	if _, e := rand.Read(b); e != nil {
@@ -89,6 +107,8 @@ func Nonce() string {
 	}
 	return base64.RawURLEncoding.EncodeToString(b)
 }
+// request performs a bounded vendor HTTP operation. Logs contain fixed
+// operation names and status codes, not URLs, headers or response bodies.
 func (c *Client) request(ctx context.Context, operation, method, endpoint, contentType string, body io.Reader, bearer bool) (data []byte, location string, err error) {
 	// operation is a fixed caller-supplied label, never a URL (which may
 	// contain credentials, account identifiers or OAuth query parameters).
@@ -148,6 +168,8 @@ func (c *Client) form(ctx context.Context, path string, vals url.Values, out any
 	}
 	return nil
 }
+// Start requests a verification code for an existing HomeID account and
+// keeps the verification token in the temporary session.
 func (c *Client) Start(ctx context.Context, email string) (err error) {
 	slog.Info("HomeID verification code requested")
 	defer func() {
@@ -195,6 +217,9 @@ func otpError(stage string, code *int) error {
 		return fmt.Errorf("HomeID %s failed (error %d); request a fresh code and report this error number if it persists", stage, *code)
 	}
 }
+// Finish verifies an emailed code, completes the browser OIDC/PKCE exchange,
+// and retrieves available appliance entries. It validates the redirect and
+// state before exchanging the authorization code.
 func (c *Client) Finish(ctx context.Context, code string) (appliances []Appliance, err error) {
 	slog.Info("HomeID code verification started")
 	defer func() {
@@ -275,6 +300,7 @@ func (c *Client) Finish(ctx context.Context, code string) (appliances []Applianc
 	slog.Info("HomeID OAuth authorization completed")
 	return c.appliances(ctx)
 }
+// decodeList accepts known appliance registry response layouts.
 func decodeList(b []byte) ([]Appliance, error) {
 	var list []Appliance
 	if json.Unmarshal(b, &list) == nil {
@@ -316,6 +342,7 @@ func (c *Client) backendLink(link string) (string, error) {
 	}
 	return u.String(), nil
 }
+// backendDevices retrieves device entries through the account backend.
 func (c *Client) backendDevices(ctx context.Context) ([]Appliance, error) {
 	b, _, e := c.request(ctx, "backend discovery", "GET", c.backend+"/.well-known/tenant/oneka", "", nil, false)
 	if e != nil {
@@ -369,6 +396,8 @@ func (c *Client) backendDevices(ctx context.Context) ([]Appliance, error) {
 	}
 	return decodeList(b)
 }
+// appliances resolves the account's appliance entries and supported
+// credential information through the vendor APIs.
 func (c *Client) appliances(ctx context.Context) ([]Appliance, error) {
 	list, e := c.backendDevices(ctx)
 	if e != nil {
@@ -486,6 +515,8 @@ func normalizeMAC(v string) string {
 	return v
 }
 
+// CloudOnly reports a firmware or registry hint that local migration may
+// be unsuitable; the cloud relay may be needed.
 func (a Appliance) CloudOnly() bool {
 	return a.ExternalID != "" || strings.Contains(a.Firmware, "/")
 }
@@ -495,6 +526,8 @@ func (c *Client) CloudAvailable(a Appliance) bool {
 	return a.Supported() && a.Thing != "" && c.refresh != ""
 }
 
+// CloudProvision returns the resolved thing and refresh token for the
+// explicitly selected compatible appliance. Both values are private.
 func (c *Client) CloudProvision(a Appliance) (thing, refresh string, err error) {
 	if !c.CloudAvailable(a) {
 		return "", "", errors.New("FUSION device or refresh token unavailable; sign in again")

@@ -1,3 +1,6 @@
+// Command mqttfryer bridges compatible Philips Airfryers to MQTT and serves
+// an authenticated configuration and status interface. It also provides CLI
+// flags for printing the build version and generating bcrypt password hashes.
 package main
 
 import (
@@ -22,6 +25,9 @@ import (
 // version is set at link time for published builds.
 var version = "dev"
 
+// main owns the application lifecycle. It loads the private configuration,
+// starts the web server and bridge, restarts workers on operator revisions,
+// and joins workers before shutting down the listener.
 func main() {
 	showVersion := flag.Bool("version", false, "print application version")
 	dir := flag.String("config", "/config", "mountable configuration directory")

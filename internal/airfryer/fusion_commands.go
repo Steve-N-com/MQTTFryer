@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // FUSION NCP control mapping adapted from Philips HomeID for Home Assistant
 // (BSD-2-Clause; see THIRD_PARTY_NOTICES.md).
+
 package airfryer
 
 import (
@@ -14,6 +15,8 @@ import (
 	"time"
 )
 
+// validFusionTemperature enforces conservative temperature limits in the
+// appliance-reported unit.
 func validFusionTemperature(n int, unit *bool) bool {
 	if unit == nil {
 		return false
@@ -24,6 +27,7 @@ func validFusionTemperature(n int, unit *bool) bool {
 	return n >= 40 && n <= 200
 }
 
+// validFusionDuration accepts durations from one to sixty whole minutes.
 func validFusionDuration(n int) bool { return n >= 60 && n <= 3600 && n%60 == 0 }
 
 // Validate the numerical request before waking an appliance. A standby
@@ -129,6 +133,8 @@ func fusionCommandProperties(name, value string, s State, profile family) (map[s
 	return p, nil
 }
 
+// fusionStateConfirms checks fresh telemetry against the expected status
+// and every required setting; a missing required field is not confirmation.
 func fusionStateConfirms(s State, props map[string]any) bool {
 	if !s.Available {
 		return false
@@ -155,6 +161,11 @@ func fusionStateConfirms(s State, props map[string]any) bool {
 	return true
 }
 
+// Command performs an enabled FUSION operation after refreshing protocol
+// and appliance state. Settings may wake a recognized sleeping appliance
+// without heating. Start and resume require separate opt-in and additional
+// safety checks. Writes are acknowledged and confirmed with fresh telemetry;
+// an uncertain outcome must never be replayed automatically.
 func (f *Fusion) Command(ctx context.Context, name, value string) (err error) {
 	loggedName := "unsupported"
 	switch name {
@@ -290,6 +301,8 @@ func (f *Fusion) wakeSleeping(ctx context.Context, logger *slog.Logger) (State, 
 	}
 }
 
+// confirmSleepingWake rediscovers the appliance ports and waits for
+// fresh supported telemetry after the shadow wake acknowledgement.
 func (f *Fusion) confirmSleepingWake(ctx context.Context, logger *slog.Logger) (State, error) {
 	wakeCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()

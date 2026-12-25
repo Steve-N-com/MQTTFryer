@@ -1,3 +1,6 @@
+// Package discovery finds potential compatible Airfryers on the local
+// network using mDNS HTTP and HTTPS service advertisements. Results are
+// unverified candidates requiring operator confirmation and authentication.
 package discovery
 
 import (
@@ -11,6 +14,8 @@ import (
 	"github.com/grandcat/zeroconf"
 )
 
+// Candidate reports a discovered model hint and network endpoint. It does
+// not prove the device's identity or protocol compatibility.
 type Candidate struct {
 	Host   string `json:"host"`
 	Model  string `json:"model"`
@@ -20,6 +25,8 @@ type Candidate struct {
 
 var patterns = regexp.MustCompile(`(?i)\b(?:HD9[0-9]{2}[0-9X]|NA[0-9]{3})\b`)
 
+// candidate filters service advertisements to recognized model codes and
+// usable unicast addresses, preferring IPv4.
 func candidate(e *zeroconf.ServiceEntry, scheme string) (Candidate, bool) {
 	name := strings.ReplaceAll(e.Instance+" "+strings.Join(e.Text, " "), "_", " ")
 	model := patterns.FindString(name)
@@ -38,6 +45,9 @@ func candidate(e *zeroconf.ServiceEntry, scheme string) (Candidate, bool) {
 	}
 	return Candidate{}, false
 }
+// Scan browses HTTP and HTTPS mDNS services until ctx is canceled or the
+// browsers finish. It deduplicates results and sorts them by host and scheme.
+// If neither browser could start, it returns the last error.
 func Scan(ctx context.Context) ([]Candidate, error) {
 	var wg sync.WaitGroup
 	var mu sync.Mutex

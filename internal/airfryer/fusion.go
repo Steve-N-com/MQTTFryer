@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // FUSION relay protocol adapted from Philips HomeID for Home Assistant
 // (BSD-2-Clause; see THIRD_PARTY_NOTICES.md).
+
 package airfryer
 
 import (
@@ -27,6 +28,7 @@ type relayMessage struct {
 	body []byte
 }
 
+// Fusion implements the cloud relay transport for supported appliance families.
 // Read, Command and Close are serialized by the device worker;
 // MQTT callbacks only enqueue bounded, private response messages.
 type Fusion struct {
@@ -46,6 +48,9 @@ type Fusion struct {
 	messages         chan relayMessage
 }
 
+// NewFusion constructs a FUSION cloud adapter for one configured appliance.
+// A resolved thing, refresh token and writable store are required so token
+// rotation can be persisted safely. It does not connect until the first read.
 func NewFusion(d config.Device, store *config.Store) (*Fusion, error) {
 	if !config.ValidThing(d.CloudThing) || d.CloudRefreshToken == "" {
 		return nil, errors.New("FUSION HomeID setup required")
@@ -56,11 +61,15 @@ func NewFusion(d config.Device, store *config.Store) (*Fusion, error) {
 	return &Fusion{cfg: d, store: store, auth: homeid.New(), refresh: d.CloudRefreshToken}, nil
 }
 
+// Close disconnects the relay and discards in-memory authentication material.
+// The owning device worker calls it after completing device operations.
 func (f *Fusion) Close() {
 	f.disconnect()
 	f.auth.Close()
 	f.refresh, f.pending = "", ""
 }
+// disconnect clears connection-scoped port and protocol evidence; a later
+// connection must rediscover the available ports.
 func (f *Fusion) disconnect() {
 	if f.client != nil {
 		f.client.Disconnect(250)
@@ -73,6 +82,8 @@ func (f *Fusion) disconnect() {
 	f.profile = unknown
 }
 
+// waitRelay waits for an MQTT operation within the caller's context and a
+// bounded transport timeout. Errors deliberately omit vendor response data.
 func waitRelay(ctx context.Context, t paho.Token) error {
 	deadline := time.NewTimer(8 * time.Second)
 	defer deadline.Stop()
@@ -97,6 +108,8 @@ func randomHex(n int) (string, error) {
 	return hex.EncodeToString(b), nil
 }
 
+// persistPending commits a newly rotated refresh token before further relay
+// operations, using the store's compare-and-swap protection.
 func (f *Fusion) persistPending() error {
 	if f.pending == "" {
 		return nil
@@ -108,6 +121,9 @@ func (f *Fusion) persistPending() error {
 	return nil
 }
 
+// connect reuses an authorized relay connection while its token is valid.
+// Otherwise it renews authorization, persists any rotation and subscribes to
+// the selected appliance's response topics.
 func (f *Fusion) connect(ctx context.Context) error {
 	if f.client != nil && f.client.IsConnectionOpen() && time.Until(f.expiry) > time.Minute {
 		return nil
@@ -191,6 +207,8 @@ func (f *Fusion) connect(ctx context.Context) error {
 }
 func (f *Fusion) shadow() string { return "$aws/things/" + f.cfg.CloudThing + "/shadow" }
 func (f *Fusion) ncp() string    { return "da_ctrl/" + f.cfg.CloudThing }
+// send publishes a correlated NCP command and returns its request ID.
+// The caller, not this transport helper, must verify the acknowledgement.
 func (f *Fusion) send(ctx context.Context, command, port string, properties map[string]any) (string, error) {
 	// Keep NCP operations serialized, with a gap between all sends.
 	if delay := time.Until(f.lastSend.Add(time.Second)); delay > 0 {
@@ -231,6 +249,8 @@ type ncpReply struct {
 	Data    json.RawMessage `json:"data"`
 }
 
+// parseFusionState validates the expected port and normalizes typed fields
+// from the supported telemetry aliases without retaining raw response data.
 func parseFusionState(data json.RawMessage, port string) (State, error) {
 	var reply struct {
 		Port       string                     `json:"portName"`
@@ -283,6 +303,10 @@ func parseFusionState(data json.RawMessage, port string) (State, error) {
 	return s, nil
 }
 
+// Read obtains correlated FUSION appliance telemetry by discovering the
+// advertised NCP interfaces and reading the recognized status port. A
+// reported shadow may indicate standby when fresh NCP state is unavailable;
+// that fallback does not authorize control-port writes.
 func (f *Fusion) Read(ctx context.Context) (State, error) {
 	f.lastNCPRead = false
 	if err := f.connect(ctx); err != nil {

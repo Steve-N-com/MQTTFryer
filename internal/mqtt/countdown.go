@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+
 package mqtt
 
 import (
@@ -23,6 +24,10 @@ type deviceTelemetry struct {
 	reportedRemaining int
 }
 
+// report replaces the estimate with a real device report, clamps negative
+// remaining times, updates the shared snapshot, and publishes device state.
+// It serializes publication with ticks so stale estimates cannot overtake
+// fresh reports.
 func (d *deviceTelemetry) report(s airfryer.State, err error, now time.Time) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -76,6 +81,8 @@ func (d *deviceTelemetry) tick(now time.Time) {
 	d.publish(d.key+"/state", string(b), true)
 }
 
+// run ticks until the worker is canceled, realigning the timer whenever
+// an actual device report replaces the countdown estimate.
 func (d *deviceTelemetry) run(ctx context.Context) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()

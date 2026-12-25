@@ -7,3 +7,4 @@
 credentials*.yaml
 !credentials.example.yaml
 .DS_Store
+/docs/generated/

@@ -15,17 +15,24 @@ import (
 	"github.com/Steve-N-com/MQTTFryer/internal/homeid"
 )
 
+// setupSession holds a temporary HomeID client, expiry and resolved
+// appliances until explicit provisioning, cancellation or expiration.
 type setupSession struct {
 	client     *homeid.Client
 	expires    time.Time
 	appliances []homeid.Appliance
 }
+// setupState serializes the administrator's setup sessions and rate limit.
 type setupState struct {
 	mu        sync.Mutex
 	sessions  map[string]*setupSession
 	lastStart time.Time
 }
 
+// setup handles authenticated LAN discovery and HomeID start, verify,
+// apply and cancel requests. It validates request origin and size, limits
+// session lifetime, and saves credentials only for an explicitly selected
+// configured device.
 func (s *Server) setup(w http.ResponseWriter, r *http.Request) {
 	if r.Method != "POST" {
 		http.Error(w, "method not allowed", 405)
