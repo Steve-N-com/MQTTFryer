@@ -150,6 +150,16 @@ go build ./cmd/mqttfryer
 
 The CI and Docker workflows run on branch pushes and external-fork PRs. Same-repository PR events skip duplicate builds; fork PRs are verified without publishing or using Docker Hub secrets. The Docker workflow smoke-tests the native image, including the embedded version, checks the amd64, arm64 and arm/v7 image build, and publishes versioned images from trusted branch builds only. Local mode has no cloud runtime dependency; FUSION mode requires Philips cloud access. No application analytics are sent. Keep runtime config, credential exports and unsanitized logs out of Git.
 
+## Pull request vulnerability scans
+
+The **Vulnerability scan** workflow runs automatically when a pull request opens, its commits change, it reopens or it is marked ready for review (including draft and fork pull requests). It can also be started manually. It does not publish images, use registry credentials, or require write permissions.
+
+- Go's `govulncheck` analyzes reachable vulnerabilities in the Go standard library and dependencies using the project's Go toolchain; reachable findings fail the check.
+- Trivy scans locally built final container images for Alpine OS packages and embedded Go dependencies on Linux amd64, arm64 and arm/v7. All severities are reported. HIGH and CRITICAL findings fail the corresponding check, even when no fix is available. Scanner or build errors also fail the check.
+- Each scan uses the current vulnerability databases. Download the Go text report and per-architecture Trivy JSON reports from the workflow run's **Artifacts** section for 30 days; container severity counts appear in the run summary. Findings are not automatically suppressed.
+
+These checks are separate from versioned builds and publishing. To require a successful scan before merging, configure the three container checks and the Go vulnerability check as required status checks in the target branch protection rules.
+
 ## Automated versions and releases
 
 Every publishing workflow run derives `vMAJOR.MINOR.BUILD`, starting with `v0.0.BUILD`. BUILD is the Docker workflow's monotonically increasing GitHub Actions run number; failed/skipped runs may leave gaps. Rerunning the same workflow run preserves its build number and merge-history cutoff. Direct pushes and manual runs do not increment MAJOR or MINOR. The version is embedded in the binary and OCI image label and is printed at startup (`MQTTFryer v0.0.42 starting`) and by `mqttfryer -version`. Local unversioned builds report `dev`; use `docker build --build-arg VERSION=v0.0.1 .` to specify a development build version.
