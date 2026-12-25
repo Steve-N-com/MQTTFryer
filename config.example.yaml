@@ -1,0 +1,43 @@
+mqtt:
+  host: "localhost"
+  port: 1883
+  username: ""
+  password: ""
+  topic_prefix: "airfryer"
+  client_id: "mqttfryer"
+  qos: 1
+  tls: false
+  tls_ca_file: "" # Absolute container path, e.g. /config/mqtt-ca.pem
+  tls_server_name: "" # Defaults to broker hostname
+  tls_insecure_skip_verify: false # Unsafe; leave false
+  retry_seconds: 30
+web:
+  listen: "127.0.0.1:8080"
+  username: "admin"
+  password_hash: ""
+devices: []
+# Example device (fill in your own local credentials privately):
+# devices:
+#   - location: kitchen
+#     name: fryer
+#     model: HD9285
+#     adapter: spectre
+#     host: ""
+#     scheme: http
+#     port: 80
+#     protocol_version: 1
+#     product_id: 1
+#     client_id: ""
+#     client_secret: ""
+#     encryption_key: ""
+#     allow_http_key_exchange: false
+#     certificate_sha256: ""
+#     idle_seconds: 60
+#     cooking_seconds: 5
+#     retry_seconds: 30
+#     allow_commands: false
+#     allow_start_commands: false # supported FUSION profiles only, requires allow_commands
+
+# FUSION cloud-only device: set adapter: fusion and model to the actual model; commands disabled by default.
+# Provision cloud_thing and cloud_refresh_token through HomeID web setup.
+# Keep both values private; they are stored only in your mounted config.
