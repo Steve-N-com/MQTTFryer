@@ -4,6 +4,14 @@ A standalone Go bridge from compatible Philips Airfryers to MQTT. GPL-3.0.
 
 **Experimental:** MQTTFryer detects SPECTRE and Venus 1/2 Airfryer protocols from authenticated local GET responses or FUSION advertised NCP interfaces and telemetry. The HD9285 cloud wake path has received user device testing; other model combinations are simulated only. Remote heating remains disabled by default.
 
+## Documentation
+
+- [Development and contributing](CONTRIBUTING.md) — local builds, tests and CI.
+- [Security and vulnerability scans](SECURITY.md) — scan coverage, daily monitoring and reporting.
+- [Versioning and releases](RELEASING.md) — build numbers, image tags and publishing.
+
+Local mode has no cloud runtime dependency; FUSION mode requires Philips cloud access. No application analytics are sent.
+
 ## Quick start
 
 1. Pair the Airfryer with HomeID, determine its local address from your router, or use LAN discovery in the web interface. Retrieve local credentials through the experimental HomeID setup or obtain the device’s own PhilipsCondor client ID and secret (base64) through an authorized credential export. See the [upstream integration](https://github.com/renaudallard/homeassistant_philips_homeid) for firmware-specific credential setup; not all firmware exposes local credentials. Never post credentials or raw device data in an issue.
@@ -140,55 +148,5 @@ All existing device command permissions and heating interlocks still apply. For 
 The bridge publishes `<topic_prefix>/bridge/available` using an MQTT last will. Device availability goes offline on connection or authentication failure. If the bridge crashes, device retained values may remain until it restarts; consult bridge availability. Use unique MQTT client IDs for separately deployed bridge instances. Set `mqtt.retry_seconds` (default 30; 1–86400 seconds) to control the delay between failed connection attempts and after a lost connection. MQTTFryer retries indefinitely, logs an initial attempt, changes in safe failure category and successful recovery, and displays the last connection error in the status UI while disconnected. Idle/cooking/retry polling is configurable in seconds per device.
 
 For openHAB 5.x, create a Generic MQTT Thing and map Number and String channels to these state topics; use `available` for availability and the bridge topic to detect service failure. Do not retain command messages.
-
-## Build and test
-
-Use Go 1.27.5 or newer (the Docker build pins Go 1.27.5 and Alpine 3.25.1, applying available Alpine package updates at build time).
-
-```sh
-go mod download
-go vet ./...
-go test -race ./...
-go build ./cmd/mqttfryer
-```
-
-The CI workflow runs on branch pushes and external-fork PRs. **Docker release** runs on branch pushes or manual requests and calls the reusable **Docker verification** workflow before publishing. Docker verification also runs for external-fork PRs, using the unversioned `dev` build without publishing or using registry secrets. Same-repository PR verification skips duplicate builds. The verification workflow smoke-tests the native image, including the embedded version, and checks amd64, arm64 and arm/v7 image builds. Only trusted branch builds publish versioned images. Local mode has no cloud runtime dependency; FUSION mode requires Philips cloud access. No application analytics are sent. Keep runtime config, credential exports and unsanitized logs out of Git.
-
-## Vulnerability scans
-
-The **Vulnerability scan** workflow runs automatically when a pull request opens, its commits change, it reopens or it is marked ready for review (including draft and fork pull requests). It can also be started manually. The pull request and manual checks do not publish images, use registry credentials, or require write permissions.
-
-- Go's `govulncheck` analyzes reachable vulnerabilities in the Go standard library and dependencies using the project's Go toolchain; reachable findings fail the check.
-- Trivy scans locally built final container images for Alpine OS packages and embedded Go dependencies on Linux amd64, arm64 and arm/v7. All severities are reported. HIGH and CRITICAL findings fail the corresponding check, even when no fix is available. Scanner or build errors also fail the check.
-- Each scan uses the current vulnerability databases. Download the Go text report and per-architecture Trivy JSON reports from the workflow run's **Artifacts** section for 30 days; container severity counts appear in the run summary. Findings are not automatically suppressed.
-
-These checks are separate from versioned builds and publishing. To require a successful scan before merging, configure the three container checks and the Go vulnerability check as required status checks in the target branch protection rules.
-
-### Daily vulnerability monitoring
-
-Once the workflow is on the default branch, GitHub Actions also runs it every day at 03:23 UTC, even when no code has changed. Scheduled scans:
-
-- Query the current Go vulnerability database (including module-level findings) and explicitly download a fresh Trivy vulnerability database; no database cache is restored between runs.
-- Scan both freshly built images (pulling current base images) and the existing public GHCR `latest` image on amd64, arm64 and arm/v7, without rebuilding the published image.
-- Fail on findings of **any severity**, including unfixed vulnerabilities, or on scanner/build failures.
-- Create or update one open GitHub issue titled **Daily vulnerability scan requires attention**, assign it to the repository owner when created, and mention the owner with a link to the run and its reports. Failed scheduled runs add a notification until the findings or scanner errors are resolved; close the issue after review. Only this scheduled notification job has issue-write permission.
-
-Enable GitHub web/email notifications in your [notification settings](https://github.com/settings/notifications) to receive these alerts. Scheduled workflows run on the default branch only, and GitHub can delay scheduled jobs or disable them after 60 days without repository activity in public repositories. This is daily monitoring of the current source and published stable image, not continuous monitoring of every historical image tag.
-
-## Automated versions and releases
-
-Every publishing workflow run derives `vMAJOR.MINOR.BUILD`, starting with `v0.0.BUILD`. BUILD is the **Docker release** workflow's monotonically increasing GitHub Actions run number; pull request verification runs have an independent counter and do not consume release build numbers. The original release workflow file (`.github/workflows/docker.yml`) is retained, so numbering continues rather than restarting. Failed/skipped release runs may still leave gaps; previously consumed numbers are not reused. Rerunning the same workflow run preserves its build number and merge-history cutoff. Direct pushes and manual runs do not increment MAJOR or MINOR. The version is embedded in the binary and OCI image label and is printed at startup (`MQTTFryer v0.0.42 starting`) by `mqttfryer -version`, and in the web interface footer. Local unversioned builds report `dev`; use `docker build --build-arg VERSION=v0.0.1 .` to specify a development build version.
-
-Merged pull requests determine the project-wide major/minor version (including squash and rebase merges): each PR merged into `main` increments MINOR; each PR merged into `release` increments MAJOR and resets MINOR to zero. Merge history is evaluated as of the workflow run's creation time. No version file needs editing, and automated Git tags do not trigger another build.
-
-| Branch | Git tags | GHCR image tags | Docker Hub image tags |
-| --- | --- | --- | --- |
-| Any other branch | `v0.0.42` | `v0.0.42` | None |
-| `main` (e.g. first merged PR) | `v0.1.43`, `v0.1`, `v0` | `v0.1.43`, `v0.1`, `v0`, `latest` | Same as GHCR |
-| `release` (e.g. first merged release PR) | `v1.0.44`, `v1.0`, `v1` | `v1.0.44`, `v1.0`, `v1`, `latest` | Same as GHCR |
-
-Numbers are illustrative. Full version tags identify a specific build/source commit; short Git and registry tags are movable aliases. Older retries cannot roll back newer stable aliases. Stable publication is serialized across `main` and `release`. The `latest` alias tracks the highest stable version, not development builds. A failed publishing run can be retried from Actions to repair a partial publication.
-
-Stable builds publish to `ghcr.io/steve-n-com/mqttfryer` and `docker.io/stevencom/mqttfryer`. The workflow also synchronizes the Docker Hub repository overview with this README (relative links become absolute). Configure repository Actions secrets `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` with a Docker Hub personal access token authorized for pushing and editing the repository overview (the description action requires read/write/delete scope). GitHub Actions must be permitted to create Git tags and publish GHCR packages. Use PRs for version increments and merge to `release` when a major release is intended; keep the two stable branches synchronized as appropriate. Do not manually move the workflow-managed version tags.
 
 See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
