@@ -8,3 +8,4 @@ credentials*.yaml
 !credentials.example.yaml
 .DS_Store
 /docs/generated/
+/docs/site/
