@@ -19,10 +19,18 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
+// version is set at link time for published builds.
+var version = "dev"
+
 func main() {
+	showVersion := flag.Bool("version", false, "print application version")
 	dir := flag.String("config", "/config", "mountable configuration directory")
 	hashPassword := flag.Bool("hash-password", false, "read password from standard input and print bcrypt hash")
 	flag.Parse()
+	if *showVersion {
+		fmt.Println("MQTTFryer " + version)
+		return
+	}
 	if *hashPassword {
 		p, e := bufio.NewReader(os.Stdin).ReadString('\n')
 		if e != nil && p == "" {
@@ -42,7 +50,7 @@ func main() {
 	}
 	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
 	slog.SetDefault(logger)
-	logger.Info("MQTTFryer starting")
+	logger.Info("MQTTFryer " + version + " starting")
 	store, err := config.Open(*dir)
 	if err != nil {
 		logger.Error("configuration could not be loaded")
