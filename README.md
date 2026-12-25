@@ -152,7 +152,7 @@ go test -race ./...
 go build ./cmd/mqttfryer
 ```
 
-The CI and Docker workflows run on branch pushes and external-fork PRs. Same-repository PR events skip duplicate builds; fork PRs are verified without publishing or using Docker Hub secrets. The Docker workflow smoke-tests the native image, including the embedded version, checks the amd64, arm64 and arm/v7 image build, and publishes versioned images from trusted branch builds only. Local mode has no cloud runtime dependency; FUSION mode requires Philips cloud access. No application analytics are sent. Keep runtime config, credential exports and unsanitized logs out of Git.
+The CI workflow runs on branch pushes and external-fork PRs. **Docker release** runs on branch pushes or manual requests and calls the reusable **Docker verification** workflow before publishing. Docker verification also runs for external-fork PRs, using the unversioned `dev` build without publishing or using registry secrets. Same-repository PR verification skips duplicate builds. The verification workflow smoke-tests the native image, including the embedded version, and checks amd64, arm64 and arm/v7 image builds. Only trusted branch builds publish versioned images. Local mode has no cloud runtime dependency; FUSION mode requires Philips cloud access. No application analytics are sent. Keep runtime config, credential exports and unsanitized logs out of Git.
 
 ## Vulnerability scans
 
@@ -177,7 +177,7 @@ Enable GitHub web/email notifications in your [notification settings](https://gi
 
 ## Automated versions and releases
 
-Every publishing workflow run derives `vMAJOR.MINOR.BUILD`, starting with `v0.0.BUILD`. BUILD is the Docker workflow's monotonically increasing GitHub Actions run number; failed/skipped runs may leave gaps. Rerunning the same workflow run preserves its build number and merge-history cutoff. Direct pushes and manual runs do not increment MAJOR or MINOR. The version is embedded in the binary and OCI image label and is printed at startup (`MQTTFryer v0.0.42 starting`) by `mqttfryer -version`, and in the web interface footer. Local unversioned builds report `dev`; use `docker build --build-arg VERSION=v0.0.1 .` to specify a development build version.
+Every publishing workflow run derives `vMAJOR.MINOR.BUILD`, starting with `v0.0.BUILD`. BUILD is the **Docker release** workflow's monotonically increasing GitHub Actions run number; pull request verification runs have an independent counter and do not consume release build numbers. The original release workflow file (`.github/workflows/docker.yml`) is retained, so numbering continues rather than restarting. Failed/skipped release runs may still leave gaps; previously consumed numbers are not reused. Rerunning the same workflow run preserves its build number and merge-history cutoff. Direct pushes and manual runs do not increment MAJOR or MINOR. The version is embedded in the binary and OCI image label and is printed at startup (`MQTTFryer v0.0.42 starting`) by `mqttfryer -version`, and in the web interface footer. Local unversioned builds report `dev`; use `docker build --build-arg VERSION=v0.0.1 .` to specify a development build version.
 
 Merged pull requests determine the project-wide major/minor version (including squash and rebase merges): each PR merged into `main` increments MINOR; each PR merged into `release` increments MAJOR and resets MINOR to zero. Merge history is evaluated as of the workflow run's creation time. No version file needs editing, and automated Git tags do not trigger another build.
 

@@ -1,0 +1,81 @@
+name: Docker verification
+on:
+  pull_request:
+  workflow_call:
+    inputs:
+      version:
+        description: Version to embed in the test images
+        type: string
+        required: true
+permissions:
+  contents: read
+jobs:
+  verify:
+    # Trusted branch pushes call this workflow; only external fork PRs need
+    # their own build. PR runs cannot consume the release workflow's counter.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test versioning
+        run: python3 -m unittest discover -s scripts -v
+      - uses: docker/setup-qemu-action@v4.4.0
+      - uses: docker/setup-buildx-action@v4.4.1
+      - name: Build native test image
+        uses: docker/build-push-action@v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: mqttfryer:ci
+          build-args: VERSION=${{ inputs.version || 'dev' }}
+      - name: Smoke test container and embedded version
+        env:
+          VERSION: ${{ inputs.version || 'dev' }}
+        run: |
+          docker run --rm mqttfryer:ci -h
+          test "$(docker run --rm mqttfryer:ci -version)" = "MQTTFryer $VERSION"
+          test "$(docker inspect --format '{{ index .Config.Labels "org.opencontainers.image.version" }}' mqttfryer:ci)" = "$VERSION"
+          docker run --rm --entrypoint id mqttfryer:ci | grep 'uid=10001'
+          config_dir=$(mktemp -d)
+          chmod 755 "$config_dir"
+          sed 's/127.0.0.1:8080/0.0.0.0:8080/' config.example.yaml > "$config_dir/config.yaml"
+          password='fixture-admin-password'
+          hash=$(printf '%s\n' "$password" | docker run --rm -i mqttfryer:ci -hash-password)
+          sed -i "s|password_hash: \"\"|password_hash: \"$hash\"|" "$config_dir/config.yaml"
+          chmod 644 "$config_dir/config.yaml"
+          docker run -d --name mqttfryer-ci -p 127.0.0.1:18080:8080 -v "$config_dir:/config:ro" mqttfryer:ci
+          trap 'docker logs mqttfryer-ci; docker rm -f mqttfryer-ci' EXIT
+          for i in {1..15}; do
+            if curl -fsS http://127.0.0.1:18080/healthz; then
+              docker logs mqttfryer-ci 2>&1 | grep -F "MQTTFryer $VERSION starting"
+              curl -fsS --user "admin:$password" http://127.0.0.1:18080/ | grep -F "<footer>MQTTFryer $VERSION · GPL-3.0"
+              exit 0
+            fi
+            sleep 1
+          done
+          exit 1
+      - name: Export test image
+        run: docker save mqttfryer:ci | gzip > /tmp/mqttfryer-test-amd64.tar.gz
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: mqttfryer-test-amd64
+          path: /tmp/mqttfryer-test-amd64.tar.gz
+          retention-days: 7
+          if-no-files-found: error
+          compression-level: 0
+      - name: Verify multi-platform build
+        uses: docker/build-push-action@v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64,linux/arm/v7
+          build-args: VERSION=${{ inputs.version || 'dev' }}
+          outputs: type=oci,dest=/tmp/mqttfryer-oci.tar
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: mqttfryer-test-multiarch-oci
+          path: /tmp/mqttfryer-oci.tar
+          retention-days: 7
+          if-no-files-found: error
