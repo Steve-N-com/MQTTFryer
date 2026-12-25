@@ -84,11 +84,13 @@ func NewSpectre(d config.Device) (*Spectre, error) {
 	}
 	return s, nil
 }
+
 // Close releases idle HTTP connections for the device.
 func (s *Spectre) Close() {
 	s.http.CloseIdleConnections()
 	slog.Info("device connection closed", "device", s.cfg.Key())
 }
+
 // parseKey decodes the vendor's 128-bit AES key, allowing the legacy
 // leading zero byte representation.
 func parseKey(v string) ([]byte, error) {
@@ -104,6 +106,7 @@ func parseKey(v string) ([]byte, error) {
 	}
 	return k, nil
 }
+
 // credentials constructs the PhilipsCondor challenge response from the
 // configured client credentials. The returned authorization value is private.
 func credentials(challenge, id, secret string) (string, error) {
@@ -134,6 +137,7 @@ func credentials(challenge, id, secret string) (string, error) {
 	h.Write(k)
 	return parts[0] + " " + base64.StdEncoding.EncodeToString(append(i, h.Sum(nil)...)), nil
 }
+
 // crypt implements the appliance's legacy AES-CBC wire encoding and
 // validates decoded padding. This protocol-specific format is not a general
 // purpose encryption scheme.
@@ -165,6 +169,7 @@ func crypt(data, key []byte, encrypt bool) ([]byte, error) {
 	}
 	return buf[:len(buf)-n], nil
 }
+
 // requestPort performs an authenticated request to a configured local
 // appliance endpoint, with bounded response size and sanitized errors.
 func (s *Spectre) requestPort(ctx context.Context, method string, product int, port string, body []byte) (result []byte, err error) {
@@ -341,6 +346,7 @@ func (s *Spectre) Read(ctx context.Context) (state State, err error) {
 
 	return s.detectLocal(ctx)
 }
+
 // Command validates configuration, command values and freshly read device
 // state before issuing a local non-heating operation. Local start and resume
 // are not supported. An uncertain write is never safe to retry automatically.

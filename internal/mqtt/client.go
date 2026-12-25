@@ -29,6 +29,7 @@ type Snapshot struct {
 	MQTTError     string                  `json:"mqtt_error,omitempty"`
 	Devices       map[string]DeviceStatus `json:"devices"`
 }
+
 // DeviceStatus combines normalized telemetry, the latest read error and
 // the timestamp of the latest device read attempt (not a countdown tick).
 type DeviceStatus struct {
@@ -36,6 +37,7 @@ type DeviceStatus struct {
 	Error   string         `json:"error,omitempty"`
 	Updated time.Time      `json:"updated"`
 }
+
 // Monitor synchronizes status snapshots shared between workers and HTTP handlers.
 type Monitor struct {
 	mu       sync.RWMutex
@@ -53,6 +55,7 @@ func (m *Monitor) Get() Snapshot {
 	}
 	return s
 }
+
 // Reset clears device and broker status for a new worker generation.
 func (m *Monitor) Reset() {
 	m.mu.Lock()
@@ -92,6 +95,7 @@ func commandNames(d config.Device) []string {
 	}
 	return names
 }
+
 // commandPayloadAllowed rejects retained, duplicate and malformed
 // individual command messages before admission to the bounded queue.
 func commandPayloadAllowed(name string, retained, duplicate bool, length int) bool {
@@ -107,6 +111,7 @@ func commandPayloadAllowed(name string, retained, duplicate bool, length int) bo
 		return false
 	}
 }
+
 // fresh checks that a queued command is recent and its broker connection
 // has not been canceled.
 func (c command) fresh() bool {
@@ -127,6 +132,7 @@ func signal(c chan struct{}) {
 	default:
 	}
 }
+
 // Run starts one worker per configured appliance and owns the MQTT broker
 // lifecycle. It returns only after cancellation, device shutdown, final
 // availability publication and subscription logging tasks have completed.

@@ -31,6 +31,7 @@ type Server struct {
 }
 
 func secureEqual(a, b string) bool { return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1 }
+
 // ServeHTTP authenticates administrative requests, serves the UI and
 // dispatches API operations. Configuration writes require a same-origin
 // JSON request and writable storage. Read-only status/configuration responses

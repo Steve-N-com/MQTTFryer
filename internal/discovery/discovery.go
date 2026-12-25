@@ -45,6 +45,7 @@ func candidate(e *zeroconf.ServiceEntry, scheme string) (Candidate, bool) {
 	}
 	return Candidate{}, false
 }
+
 // Scan browses HTTP and HTTPS mDNS services until ctx is canceled or the
 // browsers finish. It deduplicates results and sorts them by host and scheme.
 // If neither browser could start, it returns the last error.

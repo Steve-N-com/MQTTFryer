@@ -22,6 +22,7 @@ type setupSession struct {
 	expires    time.Time
 	appliances []homeid.Appliance
 }
+
 // setupState serializes the administrator's setup sessions and rate limit.
 type setupState struct {
 	mu        sync.Mutex

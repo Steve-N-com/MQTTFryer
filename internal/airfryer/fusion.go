@@ -68,6 +68,7 @@ func (f *Fusion) Close() {
 	f.auth.Close()
 	f.refresh, f.pending = "", ""
 }
+
 // disconnect clears connection-scoped port and protocol evidence; a later
 // connection must rediscover the available ports.
 func (f *Fusion) disconnect() {
@@ -207,6 +208,7 @@ func (f *Fusion) connect(ctx context.Context) error {
 }
 func (f *Fusion) shadow() string { return "$aws/things/" + f.cfg.CloudThing + "/shadow" }
 func (f *Fusion) ncp() string    { return "da_ctrl/" + f.cfg.CloudThing }
+
 // send publishes a correlated NCP command and returns its request ID.
 // The caller, not this transport helper, must verify the acknowledgement.
 func (f *Fusion) send(ctx context.Context, command, port string, properties map[string]any) (string, error) {

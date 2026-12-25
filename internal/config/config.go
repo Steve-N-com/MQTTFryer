@@ -39,6 +39,7 @@ type MQTT struct {
 	TLSInsecureSkipVerify bool   `yaml:"tls_insecure_skip_verify" json:"tls_insecure_skip_verify"`
 	RetrySeconds          int    `yaml:"retry_seconds" json:"retry_seconds"`
 }
+
 // Web configures the HTTP listener and administrator authentication.
 // PasswordHash is a bcrypt hash and is excluded from JSON responses.
 type Web struct {
@@ -46,6 +47,7 @@ type Web struct {
 	Username     string `yaml:"username" json:"username"`
 	PasswordHash string `yaml:"password_hash" json:"-"`
 }
+
 // Device configures one appliance, its transport, polling and command
 // permissions. Location and Name together form its MQTT identity. Local and
 // cloud credentials are private YAML fields and are omitted from API JSON.
@@ -72,6 +74,7 @@ type Device struct {
 	AllowCommands        bool   `yaml:"allow_commands" json:"allow_commands"`
 	AllowStartCommands   bool   `yaml:"allow_start_commands" json:"allow_start_commands"`
 }
+
 // Config is the complete mountable application configuration.
 type Config struct {
 	MQTT    MQTT     `yaml:"mqtt" json:"mqtt"`
@@ -93,8 +96,10 @@ func (m MQTT) RetryIntervalSeconds() int {
 	}
 	return m.RetrySeconds
 }
+
 // Key returns the unique location/name identifier used by MQTT and the web API.
 func (d Device) Key() string { return d.Location + "/" + d.Name }
+
 // Defaults fills omitted device transport and polling settings on a copy.
 func (d Device) Defaults() Device {
 	if d.Adapter == "" {
@@ -130,6 +135,7 @@ func (d Device) Defaults() Device {
 	}
 	return d
 }
+
 // Validate checks endpoints, topic identities, credentials, command
 // permissions and polling ranges without establishing network connections.
 func (c Config) Validate() error {
@@ -283,6 +289,7 @@ func Open(dir string) (*Store, error) {
 	s.writable = probeWritable(dir)
 	return s, nil
 }
+
 // probeWritable tests directory writability by creating and removing a
 // temporary file, which is required for atomic replacement.
 func probeWritable(dir string) bool {
@@ -295,6 +302,7 @@ func probeWritable(dir string) bool {
 	_ = os.Remove(name)
 	return true
 }
+
 // Get returns a copy of the current configuration, including private fields.
 // Only the JSON representation redacts secrets; never log this value.
 func (s *Store) Get() Config {
@@ -304,6 +312,7 @@ func (s *Store) Get() Config {
 	c.Devices = append([]Device{}, c.Devices...)
 	return c
 }
+
 // Writable reports whether the configuration directory was writable at open.
 func (s *Store) Writable() bool { s.mu.RLock(); defer s.mu.RUnlock(); return s.writable }
 
@@ -331,6 +340,7 @@ type DeviceSecrets struct {
 	CloudThing        *string `json:"cloud_thing"`
 	CloudRefreshToken *string `json:"cloud_refresh_token"`
 }
+
 // Secrets carries write-only credential changes alongside a configuration
 // update. The values must never be logged or returned to the browser.
 type Secrets struct {
@@ -342,6 +352,7 @@ type Secrets struct {
 // Update saves validated non-secret configuration changes, preserving
 // applicable stored secrets.
 func (s *Store) Update(c Config) error { return s.UpdateSecrets(c, Secrets{}) }
+
 // UpdateSecrets validates, merges and atomically saves a configuration and
 // its explicitly supplied credentials. Operator changes to devices or the
 // broker increment the worker revision.

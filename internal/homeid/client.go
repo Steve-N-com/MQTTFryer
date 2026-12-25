@@ -37,12 +37,14 @@ type Client struct {
 	auth, backend, iot            string
 	email, vtoken, token, refresh string
 }
+
 // Credentials contains private local appliance authentication material.
 type Credentials struct {
 	ID     string `json:"client_id"`
 	Secret string `json:"client_secret"`
 	Key    string `json:"encryption_key"`
 }
+
 // Appliance describes a HomeID registry entry including private identifiers
 // and possible credentials. Only a deliberately selected, sanitized
 // projection should be returned to the administration interface.
@@ -82,22 +84,26 @@ func (a Appliance) Credentials() Credentials {
 	}
 	return c
 }
+
 // DetectedModel returns a recognized model code from model metadata, or
 // an empty string. It excludes user-assigned appliance labels.
 func (a Appliance) DetectedModel() string {
 	return strings.ToUpper(modelPattern.FindString(strings.ReplaceAll(a.Model+" "+a.ModelName, "_", " ")))
 }
+
 // Supported reports whether a recognized Airfryer model pattern appears in
 // the registry entry. This is a setup hint, not proof of device capabilities.
 func (a Appliance) Supported() bool {
 	return modelPattern.MatchString(strings.ReplaceAll(a.Model+" "+a.ModelName+" "+a.Name+" "+a.FriendlyName, "_", " "))
 }
+
 // New constructs an isolated HomeID HTTP session with bounded requests
 // and explicit redirect handling.
 func New() *Client {
 	jar, _ := cookiejar.New(nil)
 	return &Client{http: &http.Client{Timeout: 12 * time.Second, Jar: jar, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, auth: "https://cdc.accounts.home.id", backend: "https://www.backend.vbs.versuni.com", iot: "https://prod.eu-da.iot.versuni.com/api/da"}
 }
+
 // Nonce returns a cryptographically random, URL-safe session identifier.
 // It panics if secure system randomness is unavailable.
 func Nonce() string {
@@ -107,6 +113,7 @@ func Nonce() string {
 	}
 	return base64.RawURLEncoding.EncodeToString(b)
 }
+
 // request performs a bounded vendor HTTP operation. Logs contain fixed
 // operation names and status codes, not URLs, headers or response bodies.
 func (c *Client) request(ctx context.Context, operation, method, endpoint, contentType string, body io.Reader, bearer bool) (data []byte, location string, err error) {
@@ -168,6 +175,7 @@ func (c *Client) form(ctx context.Context, path string, vals url.Values, out any
 	}
 	return nil
 }
+
 // Start requests a verification code for an existing HomeID account and
 // keeps the verification token in the temporary session.
 func (c *Client) Start(ctx context.Context, email string) (err error) {
@@ -217,6 +225,7 @@ func otpError(stage string, code *int) error {
 		return fmt.Errorf("HomeID %s failed (error %d); request a fresh code and report this error number if it persists", stage, *code)
 	}
 }
+
 // Finish verifies an emailed code, completes the browser OIDC/PKCE exchange,
 // and retrieves available appliance entries. It validates the redirect and
 // state before exchanging the authorization code.
@@ -300,6 +309,7 @@ func (c *Client) Finish(ctx context.Context, code string) (appliances []Applianc
 	slog.Info("HomeID OAuth authorization completed")
 	return c.appliances(ctx)
 }
+
 // decodeList accepts known appliance registry response layouts.
 func decodeList(b []byte) ([]Appliance, error) {
 	var list []Appliance
@@ -342,6 +352,7 @@ func (c *Client) backendLink(link string) (string, error) {
 	}
 	return u.String(), nil
 }
+
 // backendDevices retrieves device entries through the account backend.
 func (c *Client) backendDevices(ctx context.Context) ([]Appliance, error) {
 	b, _, e := c.request(ctx, "backend discovery", "GET", c.backend+"/.well-known/tenant/oneka", "", nil, false)
@@ -396,6 +407,7 @@ func (c *Client) backendDevices(ctx context.Context) ([]Appliance, error) {
 	}
 	return decodeList(b)
 }
+
 // appliances resolves the account's appliance entries and supported
 // credential information through the vendor APIs.
 func (c *Client) appliances(ctx context.Context) ([]Appliance, error) {
