@@ -131,8 +131,6 @@ jobs:
             echo "$image:$VERSION"
             if [[ "$STABLE" == true ]]; then
               echo "$DOCKERHUB_IMAGE:$VERSION"
-            else
-              echo "$image:experimental-${GITHUB_SHA:0:12}"
             fi
             echo EOF
           } >> "$GITHUB_OUTPUT"

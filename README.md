@@ -183,7 +183,7 @@ Merged pull requests determine the project-wide major/minor version (including s
 
 | Branch | Git tags | GHCR image tags | Docker Hub image tags |
 | --- | --- | --- | --- |
-| Any other branch | `v0.0.42` | `v0.0.42`, `experimental-<commit>` | None |
+| Any other branch | `v0.0.42` | `v0.0.42` | None |
 | `main` (e.g. first merged PR) | `v0.1.43`, `v0.1`, `v0` | `v0.1.43`, `v0.1`, `v0`, `latest` | Same as GHCR |
 | `release` (e.g. first merged release PR) | `v1.0.44`, `v1.0`, `v1` | `v1.0.44`, `v1.0`, `v1`, `latest` | Same as GHCR |
 
