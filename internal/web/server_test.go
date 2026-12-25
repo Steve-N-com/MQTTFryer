@@ -119,3 +119,30 @@ func TestMQTTTLSWebConfiguration(t *testing.T) {
 		t.Fatal("TLS settings absent or incorrect in API response")
 	}
 }
+
+func TestFooterShowsBuildVersion(t *testing.T) {
+	store, err := config.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pw := "fixture-admin-password"
+	if err := store.UpdateSecrets(store.Get(), config.Secrets{WebPassword: &pw}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		version string
+		want    string
+	}{
+		{"v0.0.42", "v0.0.42"},
+		{"", "dev"},
+		{"<test>&", "&lt;test&gt;&amp;"},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.SetBasicAuth("admin", pw)
+		out := httptest.NewRecorder()
+		(&Server{Store: store, Version: tc.version}).ServeHTTP(out, req)
+		if out.Code != http.StatusOK || !strings.Contains(out.Body.String(), "<footer>MQTTFryer "+tc.want+" · GPL-3.0") || strings.Contains(out.Body.String(), "{{BUILD_VERSION}}") {
+			t.Fatalf("footer version %q missing or incorrectly escaped (HTTP %d)", tc.version, out.Code)
+		}
+	}
+}

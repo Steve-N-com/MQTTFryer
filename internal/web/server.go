@@ -7,6 +7,7 @@ import (
 	"github.com/Steve-N-com/MQTTFryer/internal/config"
 	"github.com/Steve-N-com/MQTTFryer/internal/mqtt"
 	"golang.org/x/crypto/bcrypt"
+	"html"
 	"io"
 	"mime"
 	"net/http"
@@ -19,6 +20,7 @@ var page string
 type Server struct {
 	Store      *config.Store
 	Monitor    *mqtt.Monitor
+	Version    string
 	setupState setupState
 }
 
@@ -111,7 +113,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
-		_, _ = io.WriteString(w, page)
+		version := s.Version
+		if version == "" {
+			version = "dev"
+		}
+		_, _ = io.WriteString(w, strings.Replace(page, "{{BUILD_VERSION}}", html.EscapeString(version), 1))
 		return
 	default:
 		http.NotFound(w, r)

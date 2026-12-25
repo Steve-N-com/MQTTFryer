@@ -57,12 +57,16 @@ jobs:
           config_dir=$(mktemp -d)
           chmod 755 "$config_dir"
           sed 's/127.0.0.1:8080/0.0.0.0:8080/' config.example.yaml > "$config_dir/config.yaml"
+          password='fixture-admin-password'
+          hash=$(printf '%s\n' "$password" | docker run --rm -i mqttfryer:ci -hash-password)
+          sed -i "s|password_hash: \"\"|password_hash: \"$hash\"|" "$config_dir/config.yaml"
           chmod 644 "$config_dir/config.yaml"
           docker run -d --name mqttfryer-ci -p 127.0.0.1:18080:8080 -v "$config_dir:/config:ro" mqttfryer:ci
           trap 'docker logs mqttfryer-ci; docker rm -f mqttfryer-ci' EXIT
           for i in {1..15}; do
             if curl -fsS http://127.0.0.1:18080/healthz; then
               docker logs mqttfryer-ci 2>&1 | grep -F "MQTTFryer $VERSION starting"
+              curl -fsS --user "admin:$password" http://127.0.0.1:18080/ | grep -F "<footer>MQTTFryer $VERSION · GPL-3.0"
               exit 0
             fi
             sleep 1
