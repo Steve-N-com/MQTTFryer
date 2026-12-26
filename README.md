@@ -95,7 +95,7 @@ Base: `<topic_prefix>/<location>/<name>`. The default prefix is `airfryer`. Ever
 | `start`, `resume` | experimental empty-payload FUSION commands; require both command flags |
 | `command_result` | non-retained `<command>: accepted/rejected/unconfirmed` result |
 
-While an available appliance reports `cooking`, the bridge estimates the remaining time between actual device polls and updates the web status, retained `remaining_seconds` topic and retained JSON `state` every second (never below zero). Each device report resynchronizes the estimate; it stops when the appliance is no longer cooking, is unavailable or has no reported remaining time. Reaching zero does not infer a new appliance status or send a command. Device polling intervals and command safety checks are unchanged.
+While an available appliance reports `cooking`, the bridge estimates the remaining time between actual device polls and updates the web status, retained `remaining_seconds` topic and retained JSON `state` every second (never below zero). Repeated or decreasing minute-resolution readings do not reset or increase the countdown; a lower reported time can correct it downward, and a genuine increase in the device's reported timer starts a new countdown reference. The estimate stops when the appliance is no longer cooking, is unavailable or has no reported remaining time. Reaching zero does not infer a new appliance status or send a command. Device polling intervals and command safety checks are unchanged.
 
 Pause/stop and setting commands first read current device state. Automatic detection selects the following conservative profiles:
 
