@@ -244,7 +244,11 @@ func (f *Fusion) Command(ctx context.Context, name, value string) (err error) {
 	}
 	expected := props
 	if setting && f.profile.venus() {
-		expected = make(map[string]any, len(props)+1)
+		propCount := len(props)
+		if propCount == int(^uint(0)>>1) {
+			return errors.New("command properties too large")
+		}
+		expected = make(map[string]any, propCount+1)
 		for k, v := range props {
 			expected[k] = v
 		}
