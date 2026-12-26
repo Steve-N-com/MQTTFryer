@@ -15,28 +15,54 @@ import (
 // deviceTelemetry serializes reported state and estimated countdown publications.
 // The adapter worker remains the sole owner of actual appliance I/O.
 type deviceTelemetry struct {
-	mu                sync.Mutex
-	key               string
-	monitor           *Monitor
-	publish           func(string, string, bool)
-	status            DeviceStatus
-	updates           chan struct{}
-	reportedRemaining int
+	mu                 sync.Mutex
+	key                string
+	monitor            *Monitor
+	publish            func(string, string, bool)
+	status             DeviceStatus
+	updates            chan struct{}
+	reportedRemaining  int
+	countdownRemaining int
+	countdownStarted   time.Time
 }
 
-// report replaces the estimate with a real device report, clamps negative
-// remaining times, updates the shared snapshot, and publishes device state.
-// It serializes publication with ticks so stale estimates cannot overtake
-// fresh reports.
+// report reconciles actual device reports with the countdown and updates the
+// shared snapshot. During uninterrupted cooking, repeated or decreasing raw
+// readings cannot increase the estimate: some appliances report whole minutes.
+// A real increase in the raw timer or a new cooking session starts a new
+// countdown. Publication is serialized with ticks.
 func (d *deviceTelemetry) report(s airfryer.State, err error, now time.Time) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.reportedRemaining = 0
+	previous := d.status.State
+	cooking := err == nil && s.Available && s.Status == "cooking" && s.RemainingSeconds != nil
+	continuing := cooking && previous.Available && previous.Status == "cooking" && previous.RemainingSeconds != nil
 	if s.RemainingSeconds != nil {
-		d.reportedRemaining = max(0, *s.RemainingSeconds)
+		reported := max(0, *s.RemainingSeconds)
+		remaining := reported
+		if continuing && reported <= d.reportedRemaining {
+			// Keep the original time reference across coarse or stale readings.
+			// The previous snapshot also bounds the estimate if a tick grabbed
+			// the lock after now was captured but before this report.
+			remaining = min(d.estimate(now), *previous.RemainingSeconds)
+		}
+		// A shorter actual timer corrects the estimate immediately; a raw
+		// increase indicates an extension rather than a repeated minute value.
+		if cooking && (!continuing || reported > d.reportedRemaining || reported < remaining) {
+			remaining = reported
+			d.countdownRemaining = remaining
+			d.countdownStarted = now
+			signal(d.updates)
+		}
+		d.reportedRemaining = reported
 		// Treat each published snapshot as immutable, including its pointers.
-		remaining := d.reportedRemaining
 		s.RemainingSeconds = &remaining
+	} else {
+		d.reportedRemaining = 0
+	}
+	if !cooking {
+		d.countdownRemaining = 0
+		d.countdownStarted = time.Time{}
 	}
 	d.status = DeviceStatus{State: s, Updated: now}
 	if err != nil {
@@ -44,7 +70,6 @@ func (d *deviceTelemetry) report(s airfryer.State, err error, now time.Time) {
 		d.status.Error = err.Error()
 	}
 	d.monitor.set(d.key, d.status)
-	signal(d.updates)
 	if err != nil {
 		d.publish(d.key+"/available", "offline", true)
 	} else {
@@ -52,8 +77,22 @@ func (d *deviceTelemetry) report(s airfryer.State, err error, now time.Time) {
 	}
 }
 
-// tick estimates remaining time from elapsed monotonic time since the last
-// real appliance report, so delayed ticks do not accumulate drift.
+// estimate derives the countdown from its stable monotonic time reference,
+// not from the most recent (possibly unchanged) appliance report.
+// The caller holds mu.
+func (d *deviceTelemetry) estimate(now time.Time) int {
+	elapsed := now.Sub(d.countdownStarted) / time.Second
+	if elapsed <= 0 {
+		return d.countdownRemaining
+	}
+	if elapsed >= time.Duration(d.countdownRemaining) {
+		return 0
+	}
+	return d.countdownRemaining - int(elapsed)
+}
+
+// tick estimates remaining time without accumulating drift or increasing the
+// last published estimate if a ticker event predates a concurrent report.
 func (d *deviceTelemetry) tick(now time.Time) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -61,15 +100,8 @@ func (d *deviceTelemetry) tick(now time.Time) {
 	if !s.Available || s.Status != "cooking" || s.RemainingSeconds == nil || *s.RemainingSeconds == 0 {
 		return
 	}
-	elapsed := now.Sub(d.status.Updated) / time.Second
-	if elapsed <= 0 {
-		return
-	}
-	remaining := 0
-	if elapsed < time.Duration(d.reportedRemaining) {
-		remaining = d.reportedRemaining - int(elapsed)
-	}
-	if remaining == *s.RemainingSeconds {
+	remaining := d.estimate(now)
+	if remaining >= *s.RemainingSeconds {
 		return
 	}
 	s.RemainingSeconds = &remaining
@@ -82,7 +114,7 @@ func (d *deviceTelemetry) tick(now time.Time) {
 }
 
 // run ticks until the worker is canceled, realigning the timer whenever
-// an actual device report replaces the countdown estimate.
+// a report starts a new countdown reference. Ordinary polling does not reset it.
 func (d *deviceTelemetry) run(ctx context.Context) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
@@ -91,7 +123,7 @@ func (d *deviceTelemetry) run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-d.updates:
-			// Align the next decrement with a newly received appliance report.
+			// Align the next decrement with the new countdown reference.
 			ticker.Reset(time.Second)
 		case <-ticker.C:
 			if ctx.Err() != nil {
