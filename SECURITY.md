@@ -8,7 +8,7 @@ MQTTFryer is experimental. The automated checks below cover current source and t
 
 The **Vulnerability scan** workflow runs automatically when a pull request opens, its commits change, it reopens or it is marked ready for review (including draft and fork pull requests). It can also be started manually. The pull request and manual checks do not publish images, use registry credentials, or require write permissions.
 
-- Go's `govulncheck` analyzes reachable vulnerabilities in the Go standard library and dependencies using the project's Go toolchain; reachable findings fail the check.
+- Go's `govulncheck` analyzes reachable vulnerabilities in the Go standard library and dependencies using the project's Go toolchain; reachable findings fail the check. Manual and scheduled runs additionally scan the application’s Go dependency modules, including findings outside reachable code.
 - Trivy scans locally built final container images for Alpine OS packages and embedded Go dependencies on Linux amd64, arm64 and arm/v7. All severities are reported. HIGH and CRITICAL findings fail the corresponding check, even when no fix is available. Scanner or build errors also fail the check.
 - Each scan uses the current vulnerability databases. Download the Go text report and per-architecture Trivy JSON reports from the workflow run's **Artifacts** section for 30 days; container severity counts appear in the run summary. Findings are not automatically suppressed.
 
