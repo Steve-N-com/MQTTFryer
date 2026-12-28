@@ -43,10 +43,18 @@ cat > "$tmp/nav.html" <<'HTML'
 </nav>
 HTML
 
+# Copy only the two public branding assets, preserving README image paths.
+mkdir -p -- "$out/internal/web"
+cp -- "$root/internal/web/mqttfryer-icon.svg" "$root/internal/web/mqttfryer-icon.png" "$out/internal/web/"
+cat > "$tmp/favicon.html" <<'HTML'
+<link rel="icon" type="image/svg+xml" href="internal/web/mqttfryer-icon.svg">
+HTML
+
 render() {
   pandoc --from=gfm --to=html5 --standalone \
     --metadata "pagetitle=$3 | MQTTFryer" \
     --lua-filter="$tmp/links.lua" --include-before-body="$tmp/nav.html" \
+    --include-in-header="$tmp/favicon.html" \
     --output="$out/$2" "$root/$1"
 }
 

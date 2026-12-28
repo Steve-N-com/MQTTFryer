@@ -1,7 +1,7 @@
 // Package web provides the embedded administration interface, authenticated
 // configuration and status JSON endpoints, and temporary HomeID setup.
-// The health endpoint is intentionally unauthenticated; all other routes
-// require the configured bcrypt administrator credentials.
+// The health endpoint and static application icon are intentionally
+// unauthenticated; all other routes require the configured bcrypt credentials.
 package web
 
 import (
@@ -20,6 +20,9 @@ import (
 
 //go:embed index.html
 var page string
+
+//go:embed mqttfryer-icon.svg
+var appIcon string
 
 // Server serves the embedded UI and API using a private configuration store
 // and the bridge monitor. It maintains temporary, in-memory setup sessions.
@@ -41,6 +44,21 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("Referrer-Policy", "no-referrer")
+	// The public icon contains only static branding, so browsers can display
+	// it even before the administrator authenticates.
+	if r.URL.Path == "/favicon.svg" {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "image/svg+xml")
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
+		if r.Method == http.MethodGet {
+			_, _ = io.WriteString(w, appIcon)
+		}
+		return
+	}
 	cfg := s.Store.Get()
 	if r.URL.Path == "/healthz" {
 		if r.Method != "GET" {
@@ -123,7 +141,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
 		version := s.Version
 		if version == "" {
 			version = "dev"

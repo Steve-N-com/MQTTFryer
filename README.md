@@ -1,5 +1,7 @@
 # MQTTFryer
 
+![MQTTFryer icon](internal/web/mqttfryer-icon.png)
+
 A standalone Go bridge from compatible Philips Airfryers to MQTT. GPL-3.0.
 
 **Experimental:** MQTTFryer detects SPECTRE and Venus 1/2 Airfryer protocols from authenticated local GET responses or FUSION advertised NCP interfaces and telemetry. The HD9285 cloud wake path has received user device testing; other model combinations are simulated only. Remote heating remains disabled by default.

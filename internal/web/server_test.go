@@ -146,3 +146,55 @@ func TestFooterShowsBuildVersion(t *testing.T) {
 		}
 	}
 }
+
+func TestApplicationIcon(t *testing.T) {
+	store, err := config.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{Store: store}
+	// The static icon is available even when administration is locked.
+	for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodPost} {
+		out := httptest.NewRecorder()
+		s.ServeHTTP(out, httptest.NewRequest(method, "/favicon.svg", nil))
+		switch method {
+		case http.MethodGet:
+			if out.Code != http.StatusOK || out.Body.String() != appIcon ||
+				out.Header().Get("Content-Type") != "image/svg+xml" ||
+				!strings.Contains(out.Body.String(), "<svg") {
+				t.Fatal("embedded SVG not served correctly")
+			}
+			if !strings.Contains(out.Header().Get("Content-Security-Policy"), "sandbox") {
+				t.Fatal("SVG response must have a restrictive content security policy")
+			}
+		case http.MethodHead:
+			if out.Code != http.StatusOK || out.Body.Len() != 0 || out.Header().Get("Content-Type") != "image/svg+xml" {
+				t.Fatal("invalid icon HEAD response")
+			}
+		case http.MethodPost:
+			if out.Code != http.StatusMethodNotAllowed {
+				t.Fatal("icon must be read-only")
+			}
+		}
+	}
+	pw := "fixture-admin-password"
+	if err := store.UpdateSecrets(store.Get(), config.Secrets{WebPassword: &pw}); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	out := httptest.NewRecorder()
+	s.ServeHTTP(out, req)
+	if out.Code != http.StatusUnauthorized {
+		t.Fatal("administration must still require authentication")
+	}
+	req.SetBasicAuth("admin", pw)
+	out = httptest.NewRecorder()
+	s.ServeHTTP(out, req)
+	body := out.Body.String()
+	if out.Code != http.StatusOK ||
+		!strings.Contains(body, `rel="icon" type="image/svg+xml" href="/favicon.svg"`) ||
+		!strings.Contains(body, `<img src="/favicon.svg"`) ||
+		!strings.Contains(out.Header().Get("Content-Security-Policy"), "img-src 'self'") {
+		t.Fatal("application header or favicon is missing")
+	}
+}
